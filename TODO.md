@@ -73,7 +73,8 @@
 - [x] 主函数 `main_config()` 已实现：层替换开关（线性/注意力/softmax/rmsnorm 乘法）+ 算子参数（D 列表、c1/c2 长度）+ 根号两模式 + silu 开关，`summary()` 可打印全配置。
 - [ ] 参数集中：指数参数（D 列表；长度 2 时 c1、c2 的长度）、除法参数、根号参数（同指数参数部分）、
   根号两种缩放模式选择。（config.py 已定型，待算子实现后回填校验）
-- [ ] **silu** 实现，并包含乘法是否替换的开关。
+- [x] **silu** 实现，并包含乘法是否替换的开关。✅ `silu.py`（分支避免指数上溢；replace_mul 开关控制内部乘法是否 SNN 化）
+  + `tables.py`（按配置拟合并缓存系数表，统一调度 exp_value/div_value/sqrt_value）。tests/test_silu.py 4 项全过。
 
 ## 五、验证
 
@@ -101,3 +102,6 @@
   `sqrt.py`（两种缩放选择 x2/x4，x4 的 D1 从指数末位读取）；tests/test_sqrt_recip.py 8 项全过，
   全套 25 测试无回归。LUT 小表量化为固有粗精度（就近格点 + 5 位表），系数模式端到端误差 <3e-3。
 - **下一步**：silu.py → 层替换（softmax/rmsnorm/linear/attention）+ torch 向量化 → 主配置回填校验。
+- 2026-12-11（阶段4）：**silu + 统一调度完成**：`tables.py`（配置→系数表缓存 + exp/div/sqrt 调度）、
+  `silu.py`（x·σ(x)，replace_mul 开关）；tests/test_silu.py 4 项全过，全套 29 测试无回归。
+- **下一步**：层替换（softmax/rmsnorm/linear/attention）+ torch 向量化 → 主配置回填校验 → README 完善。
