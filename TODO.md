@@ -137,4 +137,13 @@
   1/x 5.4e-3 vs 8.8e-3、√x 3.5e-3 vs 5.8e-3——小位宽下 snn_full 反超 ~1.6×
   （参数量化主导，拟合质量差异显现：最优 2^n 缩放 + 全枚举 vs 固定 d2+10 缩放）；
   且发现 x2/x4 两模式输出 FP16 后几乎总是落在同一格点（仅半 ULP 边界分歧）。
+- 2026-12-14（乘法一致性 + 精度对比 3333/4444）：
+  `analysis/verify_vs_mm3.py` 对照 **mm3 仓库**（`gush_core` 真实路径 gushneuron/gushneuron_map +
+  `softmax/mm3_multiply.py`，11 组 (t,d)）：编码解码标量 / LUT / 映射全量位模式 / 乘法 direct+map
+  **全部逐位一致**；仅 FP16 边缘语义差异（已分类）：① 次正规输入 snn_full 冲刷 0（与双方标量路径
+  一致），mm3 map 遗留指数位；② 映射值 ≥2^16（输入指数域 30）snn_full 饱和 65504，mm3 map 回绕 inf。
+  `analysis/compare_params.py` 同配置对比 nonlinearity，参数 (d1,d2,t1,t2)=3333 与 4444：
+  1/x 5.4e-3 vs 8.8e-3（3333）、2.0e-3 vs 2.2e-3（4444）；√x 3.5e-3 vs 5.8e-3 / 1.3e-3 vs 2.0e-3；
+  2^δ 系数模式 6.2e-3/3.7e-3 vs 查表 9.7e-2——小位宽下 snn_full 全面占优，4444 全面优于 3333。
+  误差图 `analysis/out/params_{3333,4444}_error.png` + `params_compare.png`。
 - **下一步**：真模型端到端评测（对照 nonlinearity 的 GLUE/MMLU 链路）、README/文档完善。
