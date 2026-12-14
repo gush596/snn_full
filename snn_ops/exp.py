@@ -12,6 +12,7 @@
 **2 元素模式（D = [d1, d2]）**：查系数表（C0/c1/c2），类似乘法 LOD 找
 剩余位第一个 1，按 c1_len / c2_len 指定位宽取 (1.t) 的一次项、二次项输入；
 第一个 1 位置 p 决定移位：一次项移 2^(w-1-p)，二次项移 2^(2(w-1-p))（影响不同）。
+求值时一阶/二阶项合并（Horner）：P = C0 + t1·(C1 + C2·t2)，只用两次乘法。
 d2 = 系数整数位宽（拟合时区间缩放到 0..2^d2-1），t = 段内 ULP 计数。
 """
 
@@ -71,7 +72,7 @@ def encode_exp_lut(delta: float, d1: int = 2, style: str = "v2") -> float:
 
 @dataclass(frozen=True)
 class CoeffRow:
-    """一段的拟合系数：P(t) = C0 + C1·t + C2·t²（t = 段内 ULP 计数）。
+    """一段的拟合系数：P(t) = C0 + t1·(C1 + C2·t2)（Horner，两次乘法）。
 
     c1_int / c2_int 为带符号整数码值（c1_len / c2_len 位），
     恢复比例为 2^-scale1 / 2^-scale2（纯 2 的幂移位）。
@@ -90,11 +91,12 @@ def _one_point(bits: str, width: int) -> float:
 
 
 def eval_coeff_poly(row: CoeffRow, rest_bits: str, c1_len: int, c2_len: int) -> float:
-    """P = C0 + C1·t + C2·t²，t = int(rest_bits)。
+    """P = C0 + t1·(C1 + C2·t2)，一阶/二阶项合并求值（Horner），只用两次乘法。
 
-    用类似乘法的 LOD 形式计算：找 rest 第一个 1（位置 p），t = 2^(w-1-p)×(1.t̂)；
-    一次项取 c1_len 位、二次项取 c2_len 位（指定位宽，独立取位）；
-    移位随 p：一次项 2^(w-1-p)，二次项 2^(2(w-1-p))（一次项和二次项影响不同）。
+    类似乘法的 LOD 取位：找 rest 第一个 1（位置 p），t = 2^(w-1-p)×(1.t̂)；
+    两次乘法的输入各自独立取位：一次项乘数 t1 取 c1_len 位、二次项乘数 t2
+    取 c2_len 位；移位随 p：一次项 2^(w-1-p)，二次项 2^(2(w-1-p))
+    （一次项和二次项影响不同）。
     """
     w = len(rest_bits)
     p = rest_bits.find('1')
@@ -104,9 +106,10 @@ def eval_coeff_poly(row: CoeffRow, rest_bits: str, c1_len: int, c2_len: int) -> 
     tail = rest_bits[p + 1:]
     t1 = _one_point(tail, c1_len)
     t2 = _one_point(tail, c2_len)
-    linear = row.c1_int * (2.0 ** -row.scale1) * (2.0 ** shift) * t1
-    quad = row.c2_int * (2.0 ** -row.scale2) * (2.0 ** (2 * shift)) * t2 * t2
-    return row.c0 + linear + quad
+    linear_c = row.c1_int * (2.0 ** -row.scale1)                  # C1
+    quad_c = row.c2_int * (2.0 ** -row.scale2) * (2.0 ** shift)   # C2·2^s
+    inner = linear_c + quad_c * t2           # 乘法 1：C2×t2（+ C1）
+    return row.c0 + ((2.0 ** shift) * t1) * inner   # 乘法 2：t1×inner（+ C0）
 
 
 def encode_exp_coeff(delta: float, rows, d1: int, d2: int, c1_len: int, c2_len: int) -> float:

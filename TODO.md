@@ -117,4 +117,9 @@
   tests/test_torch_ops.py 6 项 + tests/test_layers.py 13 项 + tests/test_config.py 7 项全过，全套 55 测试无回归。
   回填校验发现并修复：MulConfig 缺 D 列表校验；明确 c1_len/c2_len ≥ 段内位宽时不截断。
   新增测试环境：torch 2.15.0+cpu（无 torch 时 torch 测试自动跳过）。
+- 2026-12-14（用户新约定）：**系数模式求值改为一阶/二阶项合并（Horner）**：
+  P = C0 + t1·(C1 + C2·t2)，**只用两次乘法**（C2×t2、t1×inner）；
+  c1_len/c2_len 即两次乘法各自的输入取位宽度；拟合搜索模型同步改为二阶项输入 t1·t2
+  （exp.py::eval_coeff_poly、torch_ops.py::_eval_coeff_poly、fitting.py 三处一致）。
+  c1_len == c2_len 时与原 t² 形式数学等价；全套 55 测试无回归，torch/标量保持逐位一致。
 - **下一步**：真模型端到端评测（对照 nonlinearity 的 GLUE/MMLU 链路）、README/文档完善。

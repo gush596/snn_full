@@ -1,12 +1,13 @@
 """统一拟合流程：泰勒展开一阶/二阶导数范围 → 2^n 整数缩放 → 区间 0..2^d2-1。
 
 沿用 fp16_function_workspace 的思路（generate_coefficients.py / sqrt/search.py）：
-- 每段 [a_i, a_i + 2^-d1)，段内 t = 0..2^(10-d1)-1（ULP 计数），P(t) = C0 + C1·t + C2·t²；
+- 每段 [a_i, a_i + 2^-d1)，段内 t = 0..2^(10-d1)-1（ULP 计数），
+  P(t) = C0 + t1·(C1 + C2·t2)（一阶/二阶项合并，Horner 两次乘法）；
 - C1 = f'(a)·2^-10、C2 = f''(a)/2·2^-20（泰勒展开系数）；
 - 先取一阶/二阶导数系数的全域范围（max|C1|、max|C2|），按 2^n（n 整数）缩放，
   使整数码值落在 0..2^d2-1（d2 = 系数整数位宽）；
 - C0 限定 FP16，m1/m2 按运行时取位规则（LOD 后 c1_len / c2_len 位截取，
-  见 exp.eval_coeff_poly）重新搜索最小最大误差；
+  合并求值 P = C0 + t1·(C1 + C2·t2)，见 exp.eval_coeff_poly）重新搜索最小最大误差；
 - 搜索采用完整枚举（分块向量化），保证最优（原脚本为必要条件剪枝）。
 """
 
@@ -89,7 +90,7 @@ def fit_quadratic(func, d1: int, d2: int, c1_len: int, c2_len: int, domain=(0.0,
         best = None
         for m2 in range(levels + 1):
             c2 = sign2 * m2 * s2
-            q = c2 * t2.astype(np.float64) ** 2 - f
+            q = c2 * (t1.astype(np.float64) * t2.astype(np.float64)) - f   # 二阶项合并输入 t1·t2
             m1s = np.arange(levels + 1, dtype=np.float64)
             c1s = sign1 * m1s * s1
             r = c1s[:, None] * t1.astype(np.float64)[None, :] + q[None, :]

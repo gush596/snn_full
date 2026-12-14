@@ -134,7 +134,8 @@ def _rest_tables(width: int, c1_len: int, c2_len: int, device: str = "cpu"):
 
 def _eval_coeff_poly(rows, seg: torch.Tensor, rest: torch.Tensor, width: int,
                      c1_len: int, c2_len: int) -> torch.Tensor:
-    """P = C0 + C1·t + C2·t² 的向量化（运算次序与 exp.eval_coeff_poly 一致）。"""
+    """P = C0 + t1·(C1 + C2·t2) 的向量化（Horner 两次乘法，运算次序与
+    exp.eval_coeff_poly 一致）。"""
     device = rest.device
     c0, c1, c2, inv_s1, inv_s2 = rows
     shift, t1, t2, valid = _rest_tables(width, c1_len, c2_len, str(device))
@@ -142,10 +143,11 @@ def _eval_coeff_poly(rows, seg: torch.Tensor, rest: torch.Tensor, width: int,
     idx = rest.to(torch.long)
     sh = shift[idx]
     pow2_s = _ldexp(torch.ones_like(sh), sh)
-    pow2_2s = _ldexp(torch.ones_like(sh), 2 * sh)
-    linear = ((c1[s] * inv_s1[s]) * pow2_s) * t1[idx]
-    quad = (((c2[s] * inv_s2[s]) * pow2_2s) * t2[idx]) * t2[idx]
-    return torch.where(valid[idx], (c0[s] + linear) + quad, c0[s])
+    linear_c = c1[s] * inv_s1[s]
+    quad_c = (c2[s] * inv_s2[s]) * pow2_s
+    inner = linear_c + quad_c * t2[idx]              # 乘法 1：C2×t2
+    value = c0[s] + (pow2_s * t1[idx]) * inner       # 乘法 2：t1×inner
+    return torch.where(valid[idx], value, c0[s])
 
 
 # ---------------------------------------------------------------------------
