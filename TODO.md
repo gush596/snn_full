@@ -4,7 +4,6 @@
 > [nonlinearity](https://github.com/gush596/nonlinearity)（非线性算子：指数 / 除法 / 根号），
 > 重组代码结构，统一参数配置，扩展功能。
 > **每完成一部分，更新本文件进度并 push 到本仓库。**
-
 ## 〇、现状调研（已完成）
 
 - [x] mm4 核心乘法：`gush_core/neuron_map*.py`、`softmax/mm3_multiply.py`
@@ -88,6 +87,30 @@
 
 ---
 
+## 六、GPU 映射版 + 模型替换 + 汇总测评（2026-12-14 新增）
+
+- [x] **GPU 映射版算子**（`snn_ops/gpu_map.py`，类比 mm4 `maping_gpu` / `gpu_softmax`）：
+  设备端只做位抽取 + 表 gather + 位拼装。乘法 = 1024 项同构性表（mm3 同款位技巧）；
+  exp/div/sqrt = 输入 FP16 位模式 → 输出值的 65536 项全映射表（256KB/算子/配置，
+  由 torch_ops 参考逐项生成 ⇒ 构建即逐位一致）。tests/test_gpu_map.py 全量位模式回归，
+  CPU 实测 exp 25×+ 提速，CUDA 语义相同（无 GPU 环境自动跳过）。
+- [x] **模型替换**（`layers/model_replace.py::replace_model`，参考 mm4 convert_softmax/
+  convert_qwen + nonlinearity ModuleOptions）：scope=softmax/norm/mul/both 组合：
+  - `layers/softmax.py::replace_softmax`：TorchFunctionMode 拦截 eager 全部显式 softmax
+    （torch.softmax / Tensor.softmax / F.softmax，含 nn.Softmax 模块）；
+  - `layers/norm.py`：`sn_layernorm` + `replace_layernorm`（torch.nn.LayerNorm，近似
+    根号+倒数+乘法开关）；RMSNorm 走原有 replace_rmsnorm；
+  - 乘法走原有 replace_linear_mul + replace_attention_mul。
+  tests/test_model_replace.py 4 项（替换生效/恢复、scope 隔离、nn.Softmax 拦截、layernorm 精度）。
+  顺带修复：torch.nn.RMSNorm 的 eps 可为 None（按 0 处理）；replace_rmsnorm 恢复回调容错。
+- [x] **汇总测评**（`eval/run_eval.py`，一条命令多数据集）：`python3 -m eval.run_eval --suite all`。
+  - GLUE 7 任务（SST-2/QQP/MNLI-m/QNLI/RTE/MRPC/STS-B，textattack bert 系，指标自包含）；
+  - MMLU（cais/mmlu 全学科，Qwen 系默认 Qwen/Qwen2-0.5B，5-shot 选项 loglikelihood）；
+  - case 消融：base / softmax / norm / mul / snn；profile：default / 3333 / 4444；
+  - `--smoke` 离线合成小模型全链路冒烟（不下载）；数据兼容层移植自 mm4/testfull。
+
+---
+
 ### 进度日志
 
 - 2026-12-11：完成现状调研（两仓库核心实现梳理完毕），建立本 TODO 与仓库骨架。
@@ -146,4 +169,6 @@
   1/x 5.4e-3 vs 8.8e-3（3333）、2.0e-3 vs 2.2e-3（4444）；√x 3.5e-3 vs 5.8e-3 / 1.3e-3 vs 2.0e-3；
   2^δ 系数模式 6.2e-3/3.7e-3 vs 查表 9.7e-2——小位宽下 snn_full 全面占优，4444 全面优于 3333。
   误差图 `analysis/out/params_{3333,4444}_error.png` + `params_compare.png`。
-- **下一步**：真模型端到端评测（对照 nonlinearity 的 GLUE/MMLU 链路）、README/文档完善。
+- 2026-12-14（阶段6）：**GPU 映射版 + 模型替换 + 汇总测评完成**（详见「六」小节）；
+  全套测试（含新增 test_gpu_map / test_model_replace）无回归。
+- **下一步**：真模型端到端评测（GLUE/MMLU 链路已在 eval/run_eval 就绪，待跑全量数据）、README/文档完善。

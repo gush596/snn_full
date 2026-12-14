@@ -19,6 +19,43 @@ from snn_ops.config import SnnFullConfig
 LOG2E = 1.4426950408889634
 
 
+class replace_softmax(torch.overrides.TorchFunctionMode):
+    """拦截 eager 路径上所有 softmax 调用（torch.softmax / Tensor.softmax /
+    F.softmax）路由到 sn_softmax——与 nonlinearity 的 replace_softmax（
+    TorchFunctionMode）同思路，覆盖注意力与其它全部显式 softmax。
+
+    用法：`with replace_softmax(cfg=cfg): model(**inputs)`（也可直接用
+    layers.model_replace.replace_model 统一入口）。
+    需 eager attention（sdpa/flash 的 softmax 融合在核内，无显式调用）。
+    """
+
+    def __init__(self, *, cfg: SnnFullConfig):
+        super().__init__()
+        self.cfg = cfg
+        self.calls = 0
+
+    def _compute(self, input, dim=-1, dtype=None):
+        self.calls += 1
+        return sn_softmax(input, dim, cfg=self.cfg, dtype=dtype)
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        if func in (torch.softmax, torch.Tensor.softmax, torch.nn.functional.softmax):
+            if func is torch.nn.functional.softmax:
+                params = dict(zip(("input", "dim", "dtype"), args)) if args else {}
+                params.update(kwargs)
+                if params.get("dim") is None:
+                    params["dim"] = torch.nn.functional._get_softmax_dim(
+                        "softmax", params["input"].ndim, 3)
+                return self._compute(params["input"], params.get("dim", -1),
+                                     params.get("dtype"))
+            input = kwargs.get("input", args[0] if args else None)
+            dim = kwargs.get("dim", args[1] if len(args) > 1 else -1)
+            dtype = kwargs.get("dtype", args[2] if len(args) > 2 else None)
+            return self._compute(input, -1 if dim is None else dim, dtype)
+        return func(*args, **kwargs)
+
+
 def _attention_mask(input: torch.Tensor) -> torch.Tensor:
     # eager 注意力的加性掩码用 -inf 或 dtype 最小值表示。
     return torch.isneginf(input) | (input == torch.finfo(input.dtype).min)

@@ -70,6 +70,7 @@ class SnnFullConfig:
     replace_attention_mul: bool = True    # 注意力层乘法
     replace_softmax_mul: bool = True      # softmax 里面的乘法
     replace_rmsnorm_mul: bool = True      # rmsnorm 的乘法
+    replace_layernorm_mul: bool = True    # layernorm 的乘法
     # ---- silu ----
     replace_silu: bool = True             # 是否用 SNN 化 silu 替换
     silu_replace_mul: bool = True         # silu 内部乘法是否替换
@@ -82,7 +83,8 @@ class SnnFullConfig:
     def summary(self) -> str:
         lines = ["snn_full 配置:"]
         lines.append(f"  层替换: 线性乘法={self.replace_linear_mul} 注意力乘法={self.replace_attention_mul}"
-                     f" softmax乘法={self.replace_softmax_mul} rmsnorm乘法={self.replace_rmsnorm_mul}")
+                     f" softmax乘法={self.replace_softmax_mul} rmsnorm乘法={self.replace_rmsnorm_mul}"
+                     f" layernorm乘法={self.replace_layernorm_mul}")
         lines.append(f"  silu: 替换={self.replace_silu} 内部乘法替换={self.silu_replace_mul}")
         lines.append(f"  乘法 D 列表={list(self.mul.d_list)} (T={self.mul.periods}) 进位舍入={self.mul.use_round}")
         for name, cfg in (("指数", self.exp), ("除法", self.division), ("根号", self.sqrt)):
@@ -99,6 +101,7 @@ def main_config(
     replace_attention_mul: bool = True,
     replace_softmax_mul: bool = True,
     replace_rmsnorm_mul: bool = True,
+    replace_layernorm_mul: bool = True,
     replace_silu: bool = True,
     silu_replace_mul: bool = True,
     # 乘法：D 列表
@@ -124,6 +127,7 @@ def main_config(
         replace_attention_mul=replace_attention_mul,
         replace_softmax_mul=replace_softmax_mul,
         replace_rmsnorm_mul=replace_rmsnorm_mul,
+        replace_layernorm_mul=replace_layernorm_mul,
         replace_silu=replace_silu,
         silu_replace_mul=silu_replace_mul,
         mul=MulConfig(tuple(mul_d_list), mul_use_round),

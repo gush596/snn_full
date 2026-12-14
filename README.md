@@ -51,11 +51,18 @@ xn = sn_rmsnorm(x, weight, 1e-6, cfg=cfg)            # 近似 rmsnorm
 y = sn_linear(x, w, b, cfg=cfg)                      # T2D3 映射乘法的线性层
 out = sn_attention(q, k, v, cfg=cfg)                 # eager 注意力整体替换
 
-# 模型级（上下文替换，退出恢复）
-with replace_linear_mul(model, cfg=cfg) as stats:
-    with replace_rmsnorm(model, cfg=cfg):
-        with replace_attention_mul(cfg=cfg):
-            output = model(**inputs)                 # 需 eager attention
+# 模型级（上下文替换，退出恢复；scope=softmax/norm/mul/both）
+from layers import replace_model
+with replace_model(model, cfg, scope="both") as stats:
+    output = model(**inputs)                 # 需 eager attention
+
+# GPU 映射版（类比 mm4 maping_gpu）：位抽取 + 表 gather，无逐元素计算
+from snn_ops import gpu_map
+out = gpu_map.div_map_value(x, cfg.division)          # 1/x（exp_map_value / sqrt_map_value 同）
+
+# 汇总测评：一条命令测 GLUE / MMLU 多数据集
+#   python3 -m eval.run_eval --suite all --smoke     （离线冒烟）
+#   python3 -m eval.run_eval --suite all --limit 100 （真实数据）
 ```
 
 说明：
@@ -66,4 +73,9 @@ with replace_linear_mul(model, cfg=cfg) as stats:
 - `replace_attention_mul` 捕获 `torch.matmul`（eager 注意力路径）；融合 SDPA / FlashAttention
   在核内做乘法，需改用 eager 实现。`nn.Linear` 走 `F.linear`，由 `replace_linear_mul` 处理。
 - 近似算子精度：拟合误差 <5e-4（系数模式），查表模式为 5 位表固有粗精度；T2D3 映射约 1% 量级。
+- GPU 映射版（`snn_ops/gpu_map.py`）：exp/div/sqrt 用 65536 项输入位模式→输出值全映射表
+  （256KB/算子/配置，由 torch_ops 逐项生成，逐位一致）；乘法用 1024 项同构性表（mm3 同款）。
+  纯 gather 语义，CPU/CUDA 一致；tests/test_gpu_map.py 全量位模式回归。
 - 测试：`for f in tests/test_*.py; do python3 $f; done`（无需 pytest；无 torch 时 torch 相关测试自动跳过）。
+- 测评：`python3 -m eval.run_eval --suite all`（GLUE 7 任务 + MMLU；case 消融 base/softmax/norm/mul/snn；
+  profile default/3333/4444；`--smoke` 离线冒烟）。数据兼容层（glue_data/glue_metrics）移植自 mm4/testfull。

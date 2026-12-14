@@ -54,7 +54,8 @@ class _PatchStats:
 def _module_eps(module) -> float:
     for attr in ("variance_epsilon", "eps", "epsilon"):
         if hasattr(module, attr):
-            return float(getattr(module, attr))
+            value = getattr(module, attr)
+            return float(value) if value is not None else 0.0   # torch RMSNorm 的 eps 可为 None（精确均方根）
     raise AttributeError(f"{type(module).__name__} 没有 variance_epsilon/eps 属性")
 
 
@@ -86,6 +87,14 @@ def replace_rmsnorm(model, *, cfg: SnnFullConfig):
             if original is not None:
                 state.callback(setattr, module, "forward", original)
             else:
-                state.callback(delattr, module, "forward")
+                state.callback(_delete_forward, module)
             module.forward = make_forward(module)
         yield stats
+
+
+def _delete_forward(module):
+    """删除实例上的 forward 覆盖（容忍已不存在）。"""
+    try:
+        delattr(module, "forward")
+    except AttributeError:
+        pass

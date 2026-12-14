@@ -1,0 +1,76 @@
+{
+  "config": {
+    "suite": "glue",
+    "tasks": "SST-2,MNLI-m",
+    "cases": [
+      "base",
+      "snn"
+    ],
+    "profile": "default",
+    "mul_d": "3,3",
+    "glue_model": "textattack/bert-base-uncased-{task}",
+    "mmlu_model": "Qwen/Qwen2-0.5B",
+    "limit": 64,
+    "shots": 5,
+    "batch_size": 16,
+    "max_length": 256,
+    "dtype": "auto",
+    "device": null,
+    "seed": 42,
+    "smoke": false
+  },
+  "device": "cpu",
+  "glue": {
+    "SST-2": {
+      "model": "textattack/bert-base-uncased-SST-2",
+      "split": "validation",
+      "n": 64,
+      "cases": {
+        "base": {
+          "metrics": {
+            "acc": 0.9375
+          },
+          "seconds": 2.75,
+          "delta": {
+            "acc": 0.0
+          }
+        },
+        "snn": {
+          "metrics": {
+            "acc": 0.9375
+          },
+          "seconds": 9.79,
+          "delta": {
+            "acc": 0.0
+          }
+        }
+      }
+    },
+    "MNLI-m": {
+      "model": "textattack/bert-base-uncased-MNLI",
+      "split": "validation_matched",
+      "n": 64,
+      "cases": {
+        "base": {
+          "metrics": {
+            "acc": 0.03125
+          },
+          "seconds": 4.59,
+          "delta": {
+            "acc": 0.0
+          }
+        },
+        "snn": {
+          "metrics": {
+            "acc": 0.03125
+          },
+          "seconds": 35.33,
+          "delta": {
+            "acc": 0.0
+          }
+        }
+      }
+    }
+  },
+  "total_seconds": 148.7
+}
