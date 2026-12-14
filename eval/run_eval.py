@@ -55,6 +55,11 @@ MMLU_SUBJECTS = None            # None = 全部学科
 CASES = ("base", "softmax", "norm", "mul", "snn")
 SCOPES = {"softmax": "softmax", "norm": "norm", "mul": "mul", "snn": "both"}
 LETTERS = "ABCD"
+# 模型头无语义标签名（如 textattack/bert-base-uncased-MNLI 的 LABEL_0/1/2）时的
+# 已知错位表：head 为字母序 contradiction/entailment/neutral，数据集为
+# entailment/neutral/contradiction → 模型下标 i 对应数据集标签 known[i]
+# （mm3 项目同类问题的 KNOWN_LABEL_MAPS 方案，修后 MNLI acc 0.846）。
+KNOWN_LABEL_MAPS = {"mnli": (2, 0, 1)}
 
 
 # ---------------------------------------------------------------------------
@@ -109,6 +114,8 @@ def run_glue(args, cfg, device):
                 preds = glue_data.predict(model, batches, device, regression)
             if not regression:
                 mapping = glue_data.semantic_label_map(model, task) if not args.smoke else None
+                if mapping is None and not args.smoke:
+                    mapping = KNOWN_LABEL_MAPS.get(canon)
                 if mapping:
                     preds = [mapping[p] for p in preds]
             metrics = glue_metrics.compute_metrics(task, labels, preds)

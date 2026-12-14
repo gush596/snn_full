@@ -1,7 +1,7 @@
 {
   "config": {
     "suite": "glue",
-    "tasks": "SST-2,MNLI-m",
+    "tasks": "MNLI-m",
     "cases": [
       "base",
       "snn"
@@ -10,7 +10,7 @@
     "mul_d": "3,3",
     "glue_model": "textattack/bert-base-uncased-{task}",
     "mmlu_model": "Qwen/Qwen2-0.5B",
-    "limit": 64,
+    "limit": 128,
     "shots": 5,
     "batch_size": 16,
     "max_length": 256,
@@ -21,50 +21,25 @@
   },
   "device": "cpu",
   "glue": {
-    "SST-2": {
-      "model": "textattack/bert-base-uncased-SST-2",
-      "split": "validation",
-      "n": 64,
-      "cases": {
-        "base": {
-          "metrics": {
-            "acc": 0.9375
-          },
-          "seconds": 2.75,
-          "delta": {
-            "acc": 0.0
-          }
-        },
-        "snn": {
-          "metrics": {
-            "acc": 0.9375
-          },
-          "seconds": 9.79,
-          "delta": {
-            "acc": 0.0
-          }
-        }
-      }
-    },
     "MNLI-m": {
       "model": "textattack/bert-base-uncased-MNLI",
       "split": "validation_matched",
-      "n": 64,
+      "n": 128,
       "cases": {
         "base": {
           "metrics": {
-            "acc": 0.03125
+            "acc": 0.828125
           },
-          "seconds": 4.59,
+          "seconds": 6.95,
           "delta": {
             "acc": 0.0
           }
         },
         "snn": {
           "metrics": {
-            "acc": 0.03125
+            "acc": 0.828125
           },
-          "seconds": 35.33,
+          "seconds": 47.35,
           "delta": {
             "acc": 0.0
           }
@@ -72,5 +47,5 @@
       }
     }
   },
-  "total_seconds": 148.7
+  "total_seconds": 71.0
 }
