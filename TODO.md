@@ -122,4 +122,8 @@
   c1_len/c2_len 即两次乘法各自的输入取位宽度；拟合搜索模型同步改为二阶项输入 t1·t2
   （exp.py::eval_coeff_poly、torch_ops.py::_eval_coeff_poly、fitting.py 三处一致）。
   c1_len == c2_len 时与原 t² 形式数学等价；全套 55 测试无回归，torch/标量保持逐位一致。
+- 2026-12-14（精度对比）：`analysis/compare_nonlinearity.py` 同配置对比 nonlinearity(dh_softmax)：
+  倒数/根号 snn_full 系数模式比 nonlinearity 精度好约 2×（1/x: 3.1e-4 vs 6.5e-4；
+  √x: 2.8e-4 vs 6.0e-4）；指数查表 v1/v2 与原实现逐位一致，snn_full 系数模式 (3,7) 优两个量级；
+  误差图在 analysis/out/。
 - **下一步**：真模型端到端评测（对照 nonlinearity 的 GLUE/MMLU 链路）、README/文档完善。
