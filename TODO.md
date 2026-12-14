@@ -123,7 +123,10 @@
   （exp.py::eval_coeff_poly、torch_ops.py::_eval_coeff_poly、fitting.py 三处一致）。
   c1_len == c2_len 时与原 t² 形式数学等价；全套 55 测试无回归，torch/标量保持逐位一致。
 - 2026-12-14（精度对比）：`analysis/compare_nonlinearity.py` 同配置对比 nonlinearity(dh_softmax)：
-  倒数/根号 snn_full 系数模式比 nonlinearity 精度好约 2×（1/x: 3.1e-4 vs 6.5e-4；
-  √x: 2.8e-4 vs 6.0e-4）；指数查表 v1/v2 与原实现逐位一致，snn_full 系数模式 (3,7) 优两个量级；
-  误差图在 analysis/out/。
+  输出不量化时两家拟合质量**打平**（1/x 都是 3.05e-4，最大误差同在段首 t=0 的 C0 FP16 量化）；
+  原对比的 2× 差距来自 nonlinearity 表值预量化 1/2048 网格（含量化 6.5e-4）。
+  ⚠️ 输出写回 FP16 时 snn_full 7.2e-4 vs nl 6.5e-4（同档）——精度对比取决于输出位宽约定。
+  指数查表 v1/v2 与原实现逐位一致，snn_full 系数模式 (3,7) 比查表优两个量级；误差图在 analysis/out/。
+  2026-12-14 补注：求值=整数乘法+2^n 移位（无损），误差仅来自量化点：C0 FP16、m1/m2 整数码、
+  t1/t2 截取、(可选)输出写回舍入；"全精度"说法更正为"求值链路无额外舍入"。
 - **下一步**：真模型端到端评测（对照 nonlinearity 的 GLUE/MMLU 链路）、README/文档完善。
