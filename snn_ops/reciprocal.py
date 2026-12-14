@@ -11,7 +11,7 @@
 
 import numpy as np
 
-from .bitutils import f16_from_bits, f16_to_bits
+from .bitutils import f16_from_bits, f16_round_half_up, f16_to_bits
 from .exp import eval_coeff_poly, exp_address
 
 
@@ -22,7 +22,7 @@ def _lut_table(d1: int) -> np.ndarray:
 
 
 def reciprocal_lut(x: float, d1: int = 2, style: str = "v2") -> float:
-    """1 元素模式：查表 + 进位，返回 1/x 的 FP16 近似。"""
+    """1 元素模式：查表 + 进位，返回 1/x 的 FP16 近似（输出舍入 FP16）。"""
     frac, e = np.frexp(x)                    # x = frac·2^e, frac ∈ [0.5,1)
     frac, e = float(frac), int(e)
     m = frac + frac                         # m ∈ [1,2)
@@ -32,11 +32,11 @@ def reciprocal_lut(x: float, d1: int = 2, style: str = "v2") -> float:
     if address == 0:                        # 表值 2.0 → 1/m = 1.0
         return float(np.ldexp(1.0, 1 - e))
     two_over = f16_from_bits((15 << 10) | int(_lut_table(d1)[address]))   # 2/m ∈ [1,2)
-    return float(np.ldexp(two_over, -e))    # 1/x = (2/m)·2^-e
+    return f16_round_half_up(float(np.ldexp(two_over, -e)))   # 1/x = (2/m)·2^-e
 
 
 def reciprocal_coeff(x: float, rows, d1: int, d2: int, c1_len: int, c2_len: int) -> float:
-    """2 元素模式：系数表 + LOD 取位，返回 1/x 的 FP16 近似。"""
+    """2 元素模式：系数表 + LOD 取位，返回 1/x 的 FP16 近似（输出舍入 FP16）。"""
     frac, e = np.frexp(x)
     frac, e = float(frac), int(e)
     m = frac + frac
@@ -47,4 +47,4 @@ def reciprocal_coeff(x: float, rows, d1: int, d2: int, c1_len: int, c2_len: int)
     seg = f_bits >> (10 - d1)
     rest_bits = f"{f_bits & ((1 << (10 - d1)) - 1):0{10 - d1}b}"
     value = eval_coeff_poly(rows[seg], rest_bits, c1_len, c2_len)   # ≈ 1/m ∈ (0.5, 1]
-    return float(np.ldexp(value, 1 - e))
+    return f16_round_half_up(float(np.ldexp(value, 1 - e)))

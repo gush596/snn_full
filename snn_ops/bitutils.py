@@ -1,8 +1,10 @@
-"""FP16 位级工具：位串互转、二进制串加减、LOD（找第一个 1）。
+"""FP16 位级工具：位串互转、二进制串加减、LOD（找第一个 1）、FP16 舍入。
 
 沿用 mm4/softmax/mm3_multiply.py 的字符串位操作语义，抽成公共工具供
 乘法、指数、除法、根号共用（融合的核心：所有算子共享同一套位操作原语）。
 """
+
+import math
 
 import numpy as np
 
@@ -59,3 +61,21 @@ def find_first_one(bin_str: str) -> int:
         if bit == '1':
             return i
     return -1
+
+
+def f16_round_half_up(value: float) -> float:
+    """舍入到 FP16 精度：小数末位四舍五入（half-up）+ 进位传播。
+
+    保留 1+10 位有效位，第 12 位半进位（四舍五入）；舍入跨 2 的幂边界时
+    指数 +1（进位，如 2-2^-12 → 2.0）。超出 FP16 正则范围的结果原样返回。
+    正常范围内返回值恰好是 FP16 可表示数。
+    """
+    if value == 0.0 or not math.isfinite(value):
+        return value
+    sign = -1.0 if value < 0 else 1.0
+    frac, e = math.frexp(abs(value))       # |value| = frac·2^e, frac ∈ [0.5, 1)
+    r = math.floor(frac * 2048.0 + 0.5)    # 11 位有效，四舍五入
+    if r == 2048:                          # 进位到指数
+        r = 1024
+        e += 1
+    return sign * math.ldexp(r / 2048.0, e)

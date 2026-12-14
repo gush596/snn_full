@@ -60,6 +60,9 @@ with replace_linear_mul(model, cfg=cfg) as stats:
 
 说明：
 
+- **输出约定**：指数/除法/根号的输出均为 FP16——小数末位四舍五入（half-up）+
+  进位传播（含指数舍入进位）；求值链路（整数乘法 + 2^n 移位）本身无损，
+  误差只来自量化点（C0 FP16、m1/m2 整数码、t1/t2 输入截取）。
 - `replace_attention_mul` 捕获 `torch.matmul`（eager 注意力路径）；融合 SDPA / FlashAttention
   在核内做乘法，需改用 eager 实现。`nn.Linear` 走 `F.linear`，由 `replace_linear_mul` 处理。
 - 近似算子精度：拟合误差 <5e-4（系数模式），查表模式为 5 位表固有粗精度；T2D3 映射约 1% 量级。

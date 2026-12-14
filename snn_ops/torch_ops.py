@@ -27,6 +27,17 @@ def _ldexp(mantissa: torch.Tensor, exponent: torch.Tensor) -> torch.Tensor:
     return torch.ldexp(mantissa, exponent.to(torch.int64))
 
 
+def _f16_round_half_up(x: torch.Tensor) -> torch.Tensor:
+    """舍入到 FP16 精度：小数末位四舍五入（half-up）+ 进位传播（对应
+    bitutils.f16_round_half_up；假设输入有限）。"""
+    frac, e = torch.frexp(x.abs())
+    r = torch.floor(frac * 2048.0 + 0.5)            # 11 位有效，四舍五入
+    carry = (r == 2048).to(torch.int64)             # 进位到指数
+    r = torch.where(carry == 1, torch.full_like(r, 1024.0), r)
+    out = _ldexp(r / 2048.0, e + carry)
+    return torch.where(x < 0, -out, out)
+
+
 # ---------------------------------------------------------------------------
 # 乘法：T2D3 映射（向量化 map_value / mul_value / shift_add_value）
 # ---------------------------------------------------------------------------
@@ -180,9 +191,13 @@ def _pack_exp(value: torch.Tensor, n: torch.Tensor) -> torch.Tensor:
     carry = (value >= 2.0).to(torch.float64)
     value = torch.where(carry == 1, value * 0.5, value)
     n = n + carry
-    field = torch.round((value - 1.0) * 1024).to(torch.int64) & 0x3FF
+    underflow = n < FP16_MIN_NORMAL_EXP
+    field = torch.floor((value - 1.0) * 1024 + 0.5).to(torch.int64)   # 小数末位四舍五入
+    rcarry = (field == 1024).to(torch.int64)     # 舍入进位到指数位
+    field = torch.where(field >= 1024, torch.zeros_like(field), field).clamp(min=0)
+    n = n + rcarry
     packed = ((n.to(torch.int64) + 15) << 10) | field
-    out = torch.where(n >= FP16_MIN_NORMAL_EXP, packed, torch.zeros_like(packed))
+    out = torch.where(underflow, torch.zeros_like(packed), packed)
     return out.to(torch.int16).view(torch.float16).to(torch.float64)
 
 
@@ -227,7 +242,7 @@ def div_value(x: torch.Tensor, cfg: ApproxConfig, style: str = "v2") -> torch.Te
         half_scale = _ldexp(torch.ones_like(out), -e)          # m 舍入到 2 → 1/m = 0.5
         one_scale = _ldexp(torch.ones_like(out), 1 - e)        # 表值 2.0 → 1/m = 1.0
         out = torch.where(addr == 0, one_scale, out)
-        return torch.where(carry == 1, half_scale, out)        # 进位优先（与标量一致）
+        return _f16_round_half_up(torch.where(carry == 1, half_scale, out))  # 进位优先
     m_bits = m.to(torch.float16).contiguous().view(torch.int16).to(torch.int64) & 0xFFFF
     d1, d2 = cfg.d_list
     w = 10 - d1
@@ -238,7 +253,7 @@ def div_value(x: torch.Tensor, cfg: ApproxConfig, style: str = "v2") -> torch.Te
     value = _eval_coeff_poly(rows, seg, rest, w, cfg.c1_len, cfg.c2_len)
     out = _ldexp(value, 1 - e)
     half_scale = _ldexp(torch.ones_like(out), -e)              # FP16 尾数舍入到 2
-    return torch.where(m_bits == 0x4000, half_scale, out)
+    return _f16_round_half_up(torch.where(m_bits == 0x4000, half_scale, out))
 
 
 # ---------------------------------------------------------------------------
@@ -303,4 +318,4 @@ def sqrt_value(x: torch.Tensor, cfg: SqrtConfig, style: str = "v2") -> torch.Ten
             rest = mant & ((1 << w) - 1)
             rows = _rows_to_tensors(sqrt_rows(d1, d2, cfg.c1_len, cfg.c2_len, "x4"), str(device))
             value = _eval_coeff_poly(rows, address, rest, w, cfg.c1_len, cfg.c2_len)
-    return _ldexp(value, k)
+    return _f16_round_half_up(_ldexp(value, k))

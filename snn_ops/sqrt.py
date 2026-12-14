@@ -15,7 +15,7 @@
 
 import numpy as np
 
-from .bitutils import f16_from_bits, f16_to_bits
+from .bitutils import f16_from_bits, f16_round_half_up, f16_to_bits
 from .exp import eval_coeff_poly, exp_address
 
 SQRT2_FP16 = 181.0 / 128.0      # FP16 可表示的 √2 常数（原方法二）
@@ -42,7 +42,7 @@ def _lut_table(d1: int, half_bits: int) -> np.ndarray:
 
 
 def sqrt_lut(x: float, d1: int = 2, scale_mode: str = "x4", style: str = "v2") -> float:
-    """1 元素模式：查表 + 进位。"""
+    """1 元素模式：查表 + 进位（输出舍入 FP16）。"""
     y_bits, k = _normalize4(x)
     e_field = (y_bits >> 10) & 0x1F
     mant = y_bits & 0x3FF
@@ -66,12 +66,12 @@ def sqrt_lut(x: float, d1: int = 2, scale_mode: str = "x4", style: str = "v2") -
         value = 1.0 + round((value - 1.0) * 32.0) / 32.0
     else:
         raise ValueError(f"未知缩放模式 {scale_mode!r}")
-    return float(np.ldexp(value, k))
+    return f16_round_half_up(float(np.ldexp(value, k)))
 
 
 def sqrt_coeff(x: float, rows, d1: int, d2: int, c1_len: int, c2_len: int,
                scale_mode: str = "x4") -> float:
-    """2 元素模式：系数表 + LOD 取位。"""
+    """2 元素模式：系数表 + LOD 取位（输出舍入 FP16）。"""
     y_bits, k = _normalize4(x)
     e_field = (y_bits >> 10) & 0x1F
     mant = y_bits & 0x3FF
@@ -90,4 +90,4 @@ def sqrt_coeff(x: float, rows, d1: int, d2: int, c1_len: int, c2_len: int,
         value = eval_coeff_poly(rows[address], rest_bits, c1_len, c2_len)  # ≈ sqrt(y)
     else:
         raise ValueError(f"未知缩放模式 {scale_mode!r}")
-    return float(np.ldexp(value, k))
+    return f16_round_half_up(float(np.ldexp(value, k)))

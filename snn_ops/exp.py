@@ -17,6 +17,7 @@ d2 = 系数整数位宽（拟合时区间缩放到 0..2^d2-1），t = 段内 ULP
 """
 
 from dataclasses import dataclass
+from math import floor
 
 import numpy as np
 
@@ -128,6 +129,10 @@ def encode_exp_coeff(delta: float, rows, d1: int, d2: int, c1_len: int, c2_len: 
     n += carry
     if n < FP16_MIN_NORMAL_EXP:
         return 0.0
-    field = int(round((value - 1.0) * 1024)) & 0x3FF
+    field = int(floor((value - 1.0) * 1024 + 0.5))   # 小数末位四舍五入
+    if field == 1024:                                # 舍入进位到指数位
+        field = 0
+        n += 1
+    field = max(0, field)
     packed = ((n + 15) << 10) | field
     return f16_from_bits(packed & 0xFFFF)

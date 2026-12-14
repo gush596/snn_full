@@ -11,9 +11,35 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import numpy as np  # noqa: E402
 
 from snn_ops.config import ApproxConfig, MulConfig, SqrtConfig, main_config  # noqa: E402
+from snn_ops.bitutils import f16_from_bits, f16_round_half_up, f16_to_bits  # noqa: E402
 from snn_ops.fitting import fit_quadratic  # noqa: E402
 from snn_ops.multiply import build_lut, map_value  # noqa: E402
 from snn_ops.tables import div_value, exp_rows, exp_value, sqrt_value  # noqa: E402
+
+
+def test_f16_round_half_up():
+    # 半值向上（四舍五入，区别于银行家舍入）
+    assert f16_round_half_up(1.0 + 2.0 ** -11) == 1.0 + 2.0 ** -10   # [1,2) 半 ULP 向上
+    # 进位传播跨 2 的幂边界
+    assert f16_round_half_up(2.0 - 2.0 ** -11) == 2.0                # 进位到 2
+    assert f16_round_half_up(1.0 - 2.0 ** -12) == 1.0                # 进位跨回 1
+    # 输出恒为 FP16 可表示数
+    for x in (0.1234567, 1.0 / 3, 7.7777, 1234.5, 0.9999999):
+        y = f16_round_half_up(x)
+        assert f16_from_bits(f16_to_bits(y)) == y, (x, y)
+    assert f16_round_half_up(0.0) == 0.0
+
+
+def test_operator_outputs_are_fp16():
+    """除法/根号输出（含两种模式）恒为 FP16 可表示数（小数末位四舍五入）。"""
+    xs = [1.0, 1.5, 3.99, 0.5, 123.456, 0.0625, 1024.0, 1.001]
+    for cfg in (ApproxConfig(d_list=(3,)), ApproxConfig(d_list=(3, 7), c1_len=7, c2_len=7)):
+        for x in xs:
+            for out in (div_value(x, cfg), sqrt_value(x, SqrtConfig(d_list=cfg.d_list,
+                                                                   c1_len=cfg.c1_len,
+                                                                   c2_len=cfg.c2_len,
+                                                                   scale_mode="x4"))):
+                assert f16_from_bits(f16_to_bits(out)) == out, (x, cfg, out)
 
 
 def test_main_config_summary():
@@ -81,10 +107,15 @@ def test_operator_dispatch_follows_config():
     assert v_coeff != v_coeff2, "c1_len/c2_len 应影响输出"
     # 除法同理
     assert div_value(x, lut_cfg) != div_value(x, coeff_cfg)
-    # 根号两种缩放模式
-    s_x4 = sqrt_value(x, SqrtConfig(d_list=(3, 7), c1_len=7, c2_len=7, scale_mode="x4"))
-    s_x2 = sqrt_value(x, SqrtConfig(d_list=(3, 7), c1_len=7, c2_len=7, scale_mode="x2"))
-    assert s_x4 != s_x2, "scale_mode 应影响输出"
+    # 根号两种缩放模式：系数表必然不同；输出为 FP16 后多在同格点，
+    # 密集采样确认存在分歧点
+    from snn_ops.tables import sqrt_rows
+    assert sqrt_rows(3, 7, 7, 7, "x4") != sqrt_rows(3, 7, 7, 7, "x2"), "scale_mode 应改变系数表"
+    s_cfg = SqrtConfig(d_list=(3, 7), c1_len=7, c2_len=7, scale_mode="x4")
+    t_cfg = SqrtConfig(d_list=(3, 7), c1_len=7, c2_len=7, scale_mode="x2")
+    diffs = sum(sqrt_value(x, s_cfg) != sqrt_value(x, t_cfg)
+                for x in (1.0 + i * 0.01 for i in range(300)))
+    assert diffs > 0, "密集采样下 x2/x4 输出应存在分歧点"
 
 
 def test_fitting_reproducible():
