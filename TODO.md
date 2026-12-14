@@ -133,5 +133,8 @@
   `bitutils.f16_round_half_up`；exp 尾数域舍入改 half-up 并补**舍入进位到指数位**（原 field
   `& 0x3FF` 回绕隐患）；reciprocal/sqrt（含 torch_ops）输出全部舍入 FP16。全套 57 测试通过。
   FP16 输出后与 nonlinearity **同档**（1/x: 7.2e-4 vs 6.5e-4；√x: 5.8e-4 vs 6.0e-4）；
+  系数全取 3（t1=t2=3,d1=3,d2=3，analysis/compare_all3.py 复用对方流水线同配置对比）：
+  1/x 5.4e-3 vs 8.8e-3、√x 3.5e-3 vs 5.8e-3——小位宽下 snn_full 反超 ~1.6×
+  （参数量化主导，拟合质量差异显现：最优 2^n 缩放 + 全枚举 vs 固定 d2+10 缩放）；
   且发现 x2/x4 两模式输出 FP16 后几乎总是落在同一格点（仅半 ULP 边界分歧）。
 - **下一步**：真模型端到端评测（对照 nonlinearity 的 GLUE/MMLU 链路）、README/文档完善。
