@@ -28,7 +28,7 @@
 
 - [x] **乘法**：`(T, D)` → **D 列表 `[D1, D2, ..., DT]`**（列表长度即周期数 T，各周期允许不同 d；可只含 1 个值）。
       ✅ 已实现（`snn_ops/multiply.py::MulSpec/encode_periods/build_lut`），7 项测试全过，与原 mm4 逐位一致。
-- [ ] **指数 / 除法 / 根号**：D 列表仅 1 或 2 个元素：
+- [x] **指数 / 除法 / 根号**：D 列表仅 1 或 2 个元素：
   - ✅ 指数已实现（`snn_ops/exp.py`）：1 元素查表+进位（v1 FP16 舍入 / v2 四分位中点向上，d1=2 与原实现逐位一致）；
     2 元素系数表+LOD 取位（一次项移 2^(w-1-p)、二次项移 2^(2(w-1-p))，移位影响不同）。
   - **1 元素**：执行原指数查表方案（含**进位**操作）。
@@ -37,7 +37,7 @@
     ⚠️ 第一个 1 的位置不同 → 后续移位 bit 数不同，**一次项与二次项的移位影响不同**（线性移 s、二次移 2s 量级）。
     ✅ **用户已确认此约定（2026-12-11）**；✅ 指数/除法/根号均已实现（exp.py / reciprocal.py / sqrt.py）。
   - 参数附加：c1、c2 的长度（t1、t2）。
-- [ ] **根号特殊处理**：D1 位要**从指数位的末尾开始读取**（[1,4) 区间含指数位最后一位）。
+- [x] **根号特殊处理**：D1 位**从指数位的末尾开始读取**（[1,4) 区间含指数位最后一位）。✅ sqrt.py x4 模式
 - [x] **拟合统一**（`fitting.py`）：✅ 已实现——泰勒一阶/二阶导数范围 → 2^n 整数缩放（max·2^n ≤ 2^d2-1）
   → 系数整数码值0..2^d2-1；按运行时 LOD 取位规则（c1_len/c2_len 截取）完整枚举搜索（优于原剪枝搜索）。
   exp/div/sqrt 共用；指数/倒数/根号拟合误差已验证（<5e-4），符号约定自动识别（倒数 C1≤0、根号 C2≤0）。
@@ -66,20 +66,25 @@
   ├── tests/            # 单元测试（对照原实现精度）
   └── TODO.md
   ```
-- [ ] 从 mm4、nonlinearity 搬运并去重核心逻辑，删掉无关脚本堆砌。
+- [x] 从 mm4、nonlinearity 搬运并去重核心逻辑，删掉无关脚本堆砌。
+  ✅ softmax/rmsnorm 来自 dh_softmax、乘法映射来自 mm4 T2D3，均重组为配置驱动的统一实现
+  （`layers/softmax.py`、`layers/rmsnorm.py`、`layers/linear.py`），未搬运无关脚本。
 
 ## 四、主函数总配置（`config.py`）
 
 - [x] 主函数 `main_config()` 已实现：层替换开关（线性/注意力/softmax/rmsnorm 乘法）+ 算子参数（D 列表、c1/c2 长度）+ 根号两模式 + silu 开关，`summary()` 可打印全配置。
-- [ ] 参数集中：指数参数（D 列表；长度 2 时 c1、c2 的长度）、除法参数、根号参数（同指数参数部分）、
-  根号两种缩放模式选择。（config.py 已定型，待算子实现后回填校验）
+- [x] 参数集中：指数参数（D 列表；长度 2 时 c1、c2 的长度）、除法参数、根号参数（同指数参数部分）、
+  根号两种缩放模式选择。✅ 回填校验完成（tests/test_config.py 7 项：参数确实驱动 LUT/系数表/算子输出；
+  顺带补上 MulConfig 的 D 列表校验缺口），并明确 c1_len/c2_len 仅在小于段内位宽时生效（LOD 截断）。
 - [x] **silu** 实现，并包含乘法是否替换的开关。✅ `silu.py`（分支避免指数上溢；replace_mul 开关控制内部乘法是否 SNN 化）
   + `tables.py`（按配置拟合并缓存系数表，统一调度 exp_value/div_value/sqrt_value）。tests/test_silu.py 4 项全过。
 
 ## 五、验证
 
-- [ ] 单元测试：乘法 D 列表 vs 旧 (T,D)；指数两模式误差；除法/根号对照 fp16_function_workspace 基准。
-- [ ] 拟合产物（系数表）由 fitting.py 可复现。
+- [x] 单元测试：乘法 D 列表 vs 旧 (T,D)（test_multiply 7 项）；指数两模式误差（test_exp 5 项）；
+  除法/根号对照 fp16_function_workspace 基准（test_sqrt_recip 8 项误差界 + 拟合 <5e-4 已对照）。
+- [x] 拟合产物（系数表）由 fitting.py 可复现。✅ tests/test_config.py::test_fitting_reproducible
+- [x] torch 向量化与标量路径逐位一致。✅ tests/test_torch_ops.py 6 项（乘法映射/移位加法/指数/倒数/根号）
 
 ---
 
@@ -104,4 +109,12 @@
 - **下一步**：silu.py → 层替换（softmax/rmsnorm/linear/attention）+ torch 向量化 → 主配置回填校验。
 - 2026-12-11（阶段4）：**silu + 统一调度完成**：`tables.py`（配置→系数表缓存 + exp/div/sqrt 调度）、
   `silu.py`（x·σ(x)，replace_mul 开关）；tests/test_silu.py 4 项全过，全套 29 测试无回归。
-- **下一步**：层替换（softmax/rmsnorm/linear/attention）+ torch 向量化 → 主配置回填校验 → README 完善。
+- 2026-12-14（阶段5）：**torch 向量化 + 层替换 + 回填校验完成**：
+  `snn_ops/torch_ops.py`（T2D3 映射/移位加法/指数/倒数/根号向量化，float64 与标量路径**逐位一致**，
+  eval_coeff_poly 用 rest 查表向量化）；`layers/`（`softmax.py` T2D3 换底+近似指数+近似倒数、
+  `rmsnorm.py` 近似根号+倒数+replace_rmsnorm 上下文、`linear.py` sn_linear/replace_linear_mul/
+  sn_matmul/replace_attention_mul(TorchFunctionMode)/sn_attention，均由 SnnFullConfig 统一驱动）；
+  tests/test_torch_ops.py 6 项 + tests/test_layers.py 13 项 + tests/test_config.py 7 项全过，全套 55 测试无回归。
+  回填校验发现并修复：MulConfig 缺 D 列表校验；明确 c1_len/c2_len ≥ 段内位宽时不截断。
+  新增测试环境：torch 2.15.0+cpu（无 torch 时 torch 测试自动跳过）。
+- **下一步**：真模型端到端评测（对照 nonlinearity 的 GLUE/MMLU 链路）、README/文档完善。

@@ -19,6 +19,10 @@ class MulConfig:
     d_list: tuple = (3, 3)          # 原 T=2、D=3 的等价写法；可只含 1 个值
     use_round: bool = True          # 末周期进位舍入
 
+    def __post_init__(self):
+        if not self.d_list or any((not isinstance(d, int)) or d < 1 for d in self.d_list):
+            raise ValueError(f"乘法 D 列表必须是正整数列表，得到 {self.d_list!r}")
+
     @property
     def periods(self) -> int:
         return len(self.d_list)

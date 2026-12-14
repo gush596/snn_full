@@ -1,0 +1,120 @@
+"""配置回填校验：main_config 参数确实驱动各算子 / 系数表（无需 torch）。
+
+对应 TODO「四、主函数总配置」的回填校验与「五、验证」的拟合可复现。
+"""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import numpy as np  # noqa: E402
+
+from snn_ops.config import ApproxConfig, MulConfig, SqrtConfig, main_config  # noqa: E402
+from snn_ops.fitting import fit_quadratic  # noqa: E402
+from snn_ops.multiply import build_lut, map_value  # noqa: E402
+from snn_ops.tables import div_value, exp_rows, exp_value, sqrt_value  # noqa: E402
+
+
+def test_main_config_summary():
+    cfg = main_config()
+    text = cfg.summary()
+    for key in ("线性乘法", "注意力乘法", "softmax乘法", "rmsnorm乘法", "silu",
+                "乘法 D 列表", "指数", "除法", "根号"):
+        assert key in text, key
+    assert "缩放=x4" in text
+
+
+def test_config_validation():
+    try:
+        ApproxConfig(d_list=(3, 7, 1))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("3 元素 D 列表应被拒绝")
+    try:
+        SqrtConfig(d_list=(3,), scale_mode="x8")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("非法 scale_mode 应被拒绝")
+    try:
+        MulConfig(d_list=())
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("空 D 列表应被拒绝")
+
+
+def test_mul_params_drive_lut():
+    lut_a = build_lut([3, 3], True)
+    lut_b = build_lut([3, 3], False)            # 进位舍入开关
+    lut_c = build_lut([2, 4, 5], True)          # D 列表
+    assert not (np.array_equal(lut_a[0], lut_b[0]) and np.array_equal(lut_a[1], lut_b[1])), \
+        "use_round 应改变 LUT"
+    assert not np.array_equal(lut_a[0], lut_c[0]), "D 列表应改变 LUT"
+    # 同一 LUT 下映射一致（对照点）
+    x = 1.2548828125
+    assert map_value(x, lut_a) == 1.25
+
+
+def test_exp_params_drive_coeff():
+    rows_a = exp_rows(3, 7, 7, 7)
+    rows_b = exp_rows(3, 7, 4, 4)               # c1/c2 长度 < 段内位宽 7 → 截断生效
+    rows_c = exp_rows(2, 6, 7, 7)               # d1/d2
+    assert rows_a != rows_b, "c1_len/c2_len 应改变系数表"
+    assert rows_a != rows_c, "d1/d2 应改变系数表"
+    # c1_len/c2_len ≥ 段内位宽时不截断，与不截断配置逐项一致
+    assert exp_rows(3, 7, 16, 16) == exp_rows(3, 7, 7, 7)
+
+
+def test_operator_dispatch_follows_config():
+    x = 1.7
+    lut_cfg = ApproxConfig(d_list=(3,))
+    coeff_cfg = ApproxConfig(d_list=(3, 7), c1_len=7, c2_len=7)
+    coeff2_cfg = ApproxConfig(d_list=(3, 7), c1_len=4, c2_len=4)
+    deltas = [np.log2(x) for x in (1.02, 1.3, 1.7, 2.5, 3.9)]
+    v_lut = [exp_value(d, lut_cfg) for d in deltas]
+    v_coeff = [exp_value(d, coeff_cfg) for d in deltas]
+    v_coeff2 = [exp_value(d, coeff2_cfg) for d in deltas]
+    assert v_lut != v_coeff, "查表 / 系数模式结果应不同"
+    assert v_coeff != v_coeff2, "c1_len/c2_len 应影响输出"
+    # 除法同理
+    assert div_value(x, lut_cfg) != div_value(x, coeff_cfg)
+    # 根号两种缩放模式
+    s_x4 = sqrt_value(x, SqrtConfig(d_list=(3, 7), c1_len=7, c2_len=7, scale_mode="x4"))
+    s_x2 = sqrt_value(x, SqrtConfig(d_list=(3, 7), c1_len=7, c2_len=7, scale_mode="x2"))
+    assert s_x4 != s_x2, "scale_mode 应影响输出"
+
+
+def test_fitting_reproducible():
+    """拟合产物（系数表）由 fitting.py 可复现。"""
+    for func, domain in ((np.exp2, (0.0, 1.0)), (lambda xs: 1.0 / xs, (1.0, 2.0)),
+                         (np.sqrt, (1.0, 2.0))):
+        a = fit_quadratic(func, d1=3, d2=7, c1_len=7, c2_len=7, domain=domain)
+        b = fit_quadratic(func, d1=3, d2=7, c1_len=7, c2_len=7, domain=domain)
+        assert a.rows == b.rows, "同一配置两次拟合应逐项一致"
+        assert a.max_error == b.max_error
+        assert a.scale1 == b.scale1 and a.scale2 == b.scale2
+
+
+def test_main_config_roundtrip():
+    cfg = main_config(mul_d_list=(2, 4, 5), exp_d_list=(4,), division_d_list=(3, 7),
+                      division_c1_len=5, sqrt_scale_mode="x2", replace_silu=False)
+    assert cfg.mul.d_list == (2, 4, 5) and cfg.mul.periods == 3
+    assert cfg.exp.mode == "lut" and cfg.exp.d_list == (4,)
+    assert cfg.division.mode == "coeff" and cfg.division.c1_len == 5
+    assert cfg.sqrt.scale_mode == "x2"
+    assert cfg.replace_silu is False
+
+
+def main():
+    tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
+    for fn in tests:
+        fn()
+        print(f"PASS {fn.__name__}")
+    print(f"\n{len(tests)} tests passed.")
+
+
+if __name__ == "__main__":
+    main()

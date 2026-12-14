@@ -1,0 +1,56 @@
+"""softmax 层替换：T2D3 换底 + 近似指数 + 近似倒数归一（统一配置驱动）。
+
+计算顺序（与 nonlinearity/dh_softmax/_softmax.py 一致）：
+1. 换底到 log2 域：y = T2D3(x)·log2e（replace_softmax_mul 控制 T2D3 映射）；
+2. 减行最大值（-inf 掩码行按 -inf 处理，整行掩码输出 0）；
+3. 指数差 → 近似 2^delta（exp.py 的查表+进位 / 系数表+LOD，由 cfg.exp 驱动）；
+4. 归一：权重和 → 近似倒数（reciprocal.py，由 cfg.division 驱动）× T2D3(权重)。
+
+与 dh_softmax 的差异：倒数不做 clamp_min(1)（snn_full 的倒数按 frexp 缩放，
+对任意正数成立）；行和为 0（整行掩码）时输出 0。计算在 float64 中进行，
+与 snn_ops 标量路径一致。
+"""
+
+import torch
+
+from snn_ops import torch_ops as ops
+from snn_ops.config import SnnFullConfig
+
+LOG2E = 1.4426950408889634
+
+
+def _attention_mask(input: torch.Tensor) -> torch.Tensor:
+    # eager 注意力的加性掩码用 -inf 或 dtype 最小值表示。
+    return torch.isneginf(input) | (input == torch.finfo(input.dtype).min)
+
+
+def sn_softmax(input: torch.Tensor, dim: int = -1, *, cfg: SnnFullConfig,
+               dtype: torch.dtype = None) -> torch.Tensor:
+    """推理用近似 softmax。负无穷（或 dtype 最小值）视为掩码；整行掩码返回 0。"""
+    if not input.is_floating_point():
+        raise TypeError("sn_softmax 期望浮点输入")
+    if input.numel() == 0:
+        return input.softmax(dim, dtype=dtype)
+    device = str(input.device)
+    use_mul = cfg.replace_softmax_mul
+    mapping = ops.mul_mapping(cfg.mul.d_list, cfg.mul.use_round, device) if use_mul else None
+    log2e = torch.tensor(LOG2E, dtype=torch.float64, device=input.device)
+
+    x = input.to(torch.float64)
+    y = ops.mul_value(x, log2e, mapping) if use_mul else x * LOG2E
+    masked = _attention_mask(input)
+    y = y.masked_fill(masked, -torch.inf)
+    maximum = y.amax(dim=dim, keepdim=True)
+    delta = y - maximum.masked_fill(maximum.isneginf(), 0)
+
+    weights = ops.exp_value(delta, cfg.exp)
+    weights = weights.masked_fill(masked, 0.0)
+    numerator = ops.mul_map_value(weights, mapping) if use_mul else weights
+
+    total = weights.sum(dim=dim, keepdim=True)
+    positive = total > 0
+    inverse = ops.div_value(total.clamp_min(torch.finfo(torch.float64).tiny), cfg.division)
+    result = numerator * torch.where(positive, inverse, torch.zeros_like(inverse))
+
+    invalid = (input.isnan() | input.isposinf()).any(dim=dim, keepdim=True)
+    return result.masked_fill(invalid, torch.nan).to(dtype or input.dtype)
