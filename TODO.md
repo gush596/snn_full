@@ -169,6 +169,8 @@
   1/x 5.4e-3 vs 8.8e-3（3333）、2.0e-3 vs 2.2e-3（4444）；√x 3.5e-3 vs 5.8e-3 / 1.3e-3 vs 2.0e-3；
   2^δ 系数模式 6.2e-3/3.7e-3 vs 查表 9.7e-2——小位宽下 snn_full 全面占优，4444 全面优于 3333。
   误差图 `analysis/out/params_{3333,4444}_error.png` + `params_compare.png`。
+  补充：`analysis/verify_mul_vs_mm4.py` 另对照 nonlinearity 的 `_t2d3.py` 副本（65536 全位型
+  ×(3,3)/(3,3,3)/(2,2)），结论与上条一致（含边界分类与 encode→decode 直接参考仲裁）。
 - 2026-12-14（阶段6）：**GPU 映射版 + 模型替换 + 汇总测评完成**（详见「六」小节）；
   全套测试（含新增 test_gpu_map / test_model_replace）无回归。
 - **下一步**：真模型端到端评测（GLUE/MMLU 链路已在 eval/run_eval 就绪，待跑全量数据）、README/文档完善。
