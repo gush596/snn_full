@@ -25,10 +25,11 @@ COLORS = {2: "tab:blue", 3: "tab:red", 4: "tab:green", 6: "tab:orange"}
 
 
 def fp16_grid(lo: float, hi: float) -> np.ndarray:
-    """[lo, hi) 内全部 FP16 值（位型序）。"""
+    """[lo, hi) 内全部 FP16 值（升序；排除 -0.0 等负零重复项）。"""
     bits = np.arange(0, 0x10000, dtype=np.uint16)
     vals = bits.view(np.float16).astype(np.float64)
-    return vals[(vals >= lo) & (vals < hi)]
+    mask = (vals >= lo) & (vals < hi) & ~((bits & 0x8000) != 0)   # 去掉负号位型（含 -0.0）
+    return np.sort(vals[mask])
 
 
 def build_cases():
