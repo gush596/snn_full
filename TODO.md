@@ -111,6 +111,16 @@
 
 ---
 
+- 2026-12-15（用户反馈修正 + map 表缓存 + 对比图）：
+  ① **FP16 输出范围修正**：div/sqrt 参考输出此前可超 FP16 范围（如 1/3.6e-6 ≈ 2.7e5，
+  不能存 FP16 位模式）→ `f16_round_half_up` 改为**上限饱和 ±65504**（含舍入进位溢出），
+  次正规域按 2^-24 网格四舍五入；torch_ops 镜像同步。输出恒为 FP16 可表示数。
+  ② **map 表落盘缓存**（`snn_ops/gpu_map.py`）：全映射表存 **FP16 位模式（uint16 .npy）**，
+  `snn_ops/gpu_tables/`（128KB/算子/配置，.gitignore 已覆盖）；每次运行先查表 load，
+  无表才建表保存（`set_table_dir` 可换目录）。
+  ③ **对比图**（`analysis/plot_operator_curves.py`，每算子一张 5 线：真值 + 2222/3333/4444/6666，
+  缩放域全 FP16 输入）：`analysis/out/curve_{exp,div,sqrt}.png`。
+
 ### 进度日志
 
 - 2026-12-11：完成现状调研（两仓库核心实现梳理完毕），建立本 TODO 与仓库骨架。

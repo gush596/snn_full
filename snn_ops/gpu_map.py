@@ -8,12 +8,14 @@ mm4 的 GPU 映射思想（`neuron_map.py::maping_gpu` / `softmax/gpu_softmax.py
 本模块把 snn_full 的四个算子按同一思想实现：
 - **乘法（T2D3 映射）**：沿用 mm3 的同构性——1024 项尾数表（mant + 指数增量），
   运行时 gather 后与指数域相加、符号拼装（`maping_gpu` 同款位技巧）。
-- **指数 / 除法 / 根号**：输出（FP16 精度）是**输入 FP16 位模式**的纯函数
-  （÷/√ 可能超出 FP16 范围但仍是 FP16 精度的值，因此表存 **float32 值**精确承载），
-  65536 项全映射表：`out = table[bits(x)]`，一次 gather 完成。
+- **指数 / 除法 / 根号**：输出（FP16）是**输入 FP16 位模式**的纯函数，
+  65536 项全映射表（存 **FP16 位模式 uint16**，输出饱和后恒在 FP16 范围内）：
+  `out = table[bits(x)]`，一次 gather 完成。
   表由 `torch_ops` 参考实现逐项生成 ⇒ 构建即保证与标量 / torch 路径**逐位一致**
   （tests/test_gpu_map.py 有全量位模式回归）。
-  表大小：65536 × 4B = 256KB / 算子 / 配置，GPU L2 常驻量级。
+  表**落盘缓存**于 `snn_ops/gpu_tables/`（.npy，每算子/配置 128KB）：每次运行先查表，
+  有则直接 load，无则建表并保存（lru_cache 再做进程内缓存）。
+  表大小：65536 × 2B = 128KB / 算子 / 配置，GPU L2 常驻量级。
 
 所有函数接受任意 dtype 的 torch.Tensor（CPU/CUDA 均可，随输入设备），
 输出 torch.float32（FP16 精度语义，与参考实现逐位一致；乘法输出同）；
@@ -23,6 +25,7 @@ CUDA / CPU 语义完全相同（纯整数 gather），有 CUDA 时自动在 GPU 
 """
 
 from functools import lru_cache
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -34,6 +37,15 @@ from .torch_ops import mul_map_value as _mul_ref
 from .torch_ops import sqrt_value as _sqrt_ref
 
 _FP16_PATTERNS = 1 << 16
+_TABLE_DIR = Path(__file__).resolve().parent / "gpu_tables"
+
+
+def set_table_dir(path) -> Path:
+    """指定映射表落盘目录（默认 snn_ops/gpu_tables/）。"""
+    global _TABLE_DIR
+    _TABLE_DIR = Path(path)
+    _full_map_table.cache_clear()
+    return _TABLE_DIR
 
 
 def _cfg_key(cfg) -> tuple:
@@ -49,28 +61,43 @@ def _cfg_key(cfg) -> tuple:
 # 指数 / 除法 / 根号：输入 FP16 位模式 → 输出 FP16 位模式 全映射表
 # ---------------------------------------------------------------------------
 
+def _table_path(kind: str, key: tuple) -> Path:
+    """配置键 → 表文件路径（每个算子/配置一张表）。"""
+    d_list, c1, c2 = key[1], key[2], key[3]
+    name = f"{kind}_d{'-'.join(map(str, d_list))}_c1-{c1}_c2-{c2}"
+    if kind == "sqrt":
+        name += f"_{key[4]}"
+    return _TABLE_DIR / f"{name}.npy"
+
+
 @lru_cache(maxsize=64)
 def _full_map_table(kind: str, key: tuple, device: str) -> torch.Tensor:
-    """对全部 2^16 个 FP16 位模式求参考实现输出，存为 float32 值表。
+    """对全部 2^16 个 FP16 位模式求参考实现输出，存为 FP16 位模式表（uint16）。
 
-    参考输出是 FP16 精度值（含超 FP16 范围的溢出值，如 1/x 的 2^18 量级），
-    float32 可无损承载（24 位尾数 ≥ FP16 的 11 位）。
+    输出经 FP16 舍入+饱和后恒为 FP16 可表示数，表直接存位模式。
+    **每次运行检查有没有表**：有则 load，无则由 torch_ops 参考生成并保存。
     """
-    patterns = (torch.arange(_FP16_PATTERNS, dtype=torch.int32, device="cpu")
-                .to(torch.int16).view(torch.float16).to(torch.float64))
-    d_list, c1_len, c2_len = key[1], key[2], key[3]
-    if kind == "exp":
-        cfg = ApproxConfig(d_list, c1_len, c2_len)
-        out = _exp_ref(patterns, cfg)
-    elif kind == "div":
-        cfg = ApproxConfig(d_list, c1_len, c2_len)
-        out = _div_ref(patterns, cfg)
-    elif kind == "sqrt":
-        cfg = SqrtConfig(d_list, c1_len, c2_len, key[4])
-        out = _sqrt_ref(patterns, cfg)
-    else:
-        raise ValueError(kind)
-    return out.to(torch.float32).to(device)
+    path = _table_path(kind, key)
+    if path.exists():                                   # 有表 → 直接 load
+        patt = torch.from_numpy(np.load(path).astype(np.uint16))
+    else:                                               # 无表 → 建表并保存
+        patterns = (torch.arange(_FP16_PATTERNS, dtype=torch.int32, device="cpu")
+                    .to(torch.int16).view(torch.float16).to(torch.float64))
+        d_list, c1_len, c2_len = key[1], key[2], key[3]
+        if kind == "exp":
+            out = _exp_ref(patterns, ApproxConfig(d_list, c1_len, c2_len))
+        elif kind == "div":
+            out = _div_ref(patterns, ApproxConfig(d_list, c1_len, c2_len))
+        elif kind == "sqrt":
+            out = _sqrt_ref(patterns, SqrtConfig(d_list, c1_len, c2_len, key[4]))
+        else:
+            raise ValueError(kind)
+        values = out.to(torch.float32).cpu()
+        patt = values.to(torch.float16).contiguous().view(torch.int16).to(torch.uint16)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        np.save(path, patt.numpy())
+    out = patt.to(torch.int16).view(torch.float16).to(torch.float32)
+    return out.to(device)
 
 
 def _gather(bits: torch.Tensor, table: torch.Tensor) -> torch.Tensor:

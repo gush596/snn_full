@@ -28,11 +28,20 @@ def test_f16_round_half_up():
         y = f16_round_half_up(x)
         assert f16_from_bits(f16_to_bits(y)) == y, (x, y)
     assert f16_round_half_up(0.0) == 0.0
+    # 超 FP16 上限 → 饱和为最大值（不产生越界/inf）
+    assert f16_round_half_up(274432.0) == 65504.0
+    assert f16_round_half_up(-274432.0) == -65504.0
+    assert f16_round_half_up(65520.0) == 65504.0         # 舍入进位溢出 → 饱和
+    assert f16_round_half_up(1e30) == 65504.0
+    # 次正规域 2^-24 网格（可进位到最小正则数）
+    assert f16_round_half_up(2.0 ** -25) == 2.0 ** -24   # 半值向上
+    assert f16_round_half_up(1e-8) == 0.0
+    assert f16_round_half_up(2.0 ** -14 - 2.0 ** -25) == 2.0 ** -14
 
 
 def test_operator_outputs_are_fp16():
     """除法/根号输出（含两种模式）恒为 FP16 可表示数（小数末位四舍五入）。"""
-    xs = [1.0, 1.5, 3.99, 0.5, 123.456, 0.0625, 1024.0, 1.001]
+    xs = [1.0, 1.5, 3.99, 0.5, 123.456, 0.0625, 1024.0, 1.001, 3.6e-6, 1e-3]
     for cfg in (ApproxConfig(d_list=(3,)), ApproxConfig(d_list=(3, 7), c1_len=7, c2_len=7)):
         for x in xs:
             for out in (div_value(x, cfg), sqrt_value(x, SqrtConfig(d_list=cfg.d_list,
@@ -40,6 +49,14 @@ def test_operator_outputs_are_fp16():
                                                                    c2_len=cfg.c2_len,
                                                                    scale_mode="x4"))):
                 assert f16_from_bits(f16_to_bits(out)) == out, (x, cfg, out)
+                assert abs(out) <= 65504.0, (x, cfg, out)   # 不超 FP16 上限
+
+
+def test_operator_saturates_at_fp16_max():
+    """越界输出饱和为 FP16 最大值（如 1/3.6e-6 = 274432 → 65504）。"""
+    for cfg in (ApproxConfig(d_list=(3,)), ApproxConfig(d_list=(3, 7), c1_len=7, c2_len=7)):
+        assert div_value(3.6e-6, cfg) == 65504.0, cfg
+        assert div_value(1e-9, cfg) == 65504.0, cfg
 
 
 def test_main_config_summary():

@@ -28,14 +28,18 @@ def _ldexp(mantissa: torch.Tensor, exponent: torch.Tensor) -> torch.Tensor:
 
 
 def _f16_round_half_up(x: torch.Tensor) -> torch.Tensor:
-    """舍入到 FP16 精度：小数末位四舍五入（half-up）+ 进位传播（对应
-    bitutils.f16_round_half_up；假设输入有限）。"""
-    frac, e = torch.frexp(x.abs())
+    """舍入到 FP16：小数末位四舍五入（half-up）+ 进位传播 + 范围饱和（对应
+    bitutils.f16_round_half_up；超上限 → ±65504，次正规域 2^-24 网格；假设输入有限）。"""
+    sign = torch.where(x < 0, -torch.ones_like(x), torch.ones_like(x))
+    v = x.abs()
+    frac, e = torch.frexp(v)
     r = torch.floor(frac * 2048.0 + 0.5)            # 11 位有效，四舍五入
     carry = (r == 2048).to(torch.int64)             # 进位到指数
     r = torch.where(carry == 1, torch.full_like(r, 1024.0), r)
-    out = _ldexp(r / 2048.0, e + carry)
-    return torch.where(x < 0, -out, out)
+    normal = _ldexp(r / 2048.0, e + carry)
+    sub = torch.floor(v * 2.0 ** 24 + 0.5) * 2.0 ** -24   # 次正规域 2^-24 网格
+    out = torch.where(v < 2.0 ** -14, sub, normal)
+    return sign * out.clamp(max=65504.0)            # 上限饱和
 
 
 # ---------------------------------------------------------------------------

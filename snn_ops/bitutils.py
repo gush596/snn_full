@@ -64,18 +64,23 @@ def find_first_one(bin_str: str) -> int:
 
 
 def f16_round_half_up(value: float) -> float:
-    """舍入到 FP16 精度：小数末位四舍五入（half-up）+ 进位传播。
+    """舍入到 FP16：小数末位四舍五入（half-up）+ 进位传播 + 范围饱和。
 
     保留 1+10 位有效位，第 12 位半进位（四舍五入）；舍入跨 2 的幂边界时
-    指数 +1（进位，如 2-2^-12 → 2.0）。超出 FP16 正则范围的结果原样返回。
-    正常范围内返回值恰好是 FP16 可表示数。
+    指数 +1（进位，如 2-2^-12 → 2.0）。**不产生超 FP16 范围的结果**：
+    超上限（含舍入后溢出）→ ±65504（饱和）；次正规域按 2^-24 网格
+    四舍五入（可进位到最小正则数）。返回值恒为 FP16 可表示数。
     """
     if value == 0.0 or not math.isfinite(value):
         return value
     sign = -1.0 if value < 0 else 1.0
-    frac, e = math.frexp(abs(value))       # |value| = frac·2^e, frac ∈ [0.5, 1)
+    v = abs(value)
+    if v < 2.0 ** -14:                     # 次正规域：FP16 网格 2^-24
+        return sign * math.floor(v * 2.0 ** 24 + 0.5) * 2.0 ** -24
+    frac, e = math.frexp(v)                # |value| = frac·2^e, frac ∈ [0.5, 1)
     r = math.floor(frac * 2048.0 + 0.5)    # 11 位有效，四舍五入
     if r == 2048:                          # 进位到指数
         r = 1024
         e += 1
-    return sign * math.ldexp(r / 2048.0, e)
+    out = math.ldexp(r / 2048.0, e)
+    return sign * min(out, 65504.0)        # 上限饱和（不产生 inf/越界值）
