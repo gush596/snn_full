@@ -50,11 +50,11 @@ def set_table_dir(path) -> Path:
 
 
 def _cfg_key(cfg) -> tuple:
-    """配置 → 可缓存的键（mode 由 D 列表长度推导，不入键）。"""
+    """配置 → 可缓存的键（mode 由 D 列表长度推导，不入键；objective 末位）。"""
     if isinstance(cfg, SqrtConfig):
-        return ("sqrt", tuple(cfg.d_list), cfg.c1_len, cfg.c2_len, cfg.scale_mode)
+        return ("sqrt", tuple(cfg.d_list), cfg.c1_len, cfg.c2_len, cfg.scale_mode, cfg.objective)
     if isinstance(cfg, ApproxConfig):
-        return ("approx", tuple(cfg.d_list), cfg.c1_len, cfg.c2_len)
+        return ("approx", tuple(cfg.d_list), cfg.c1_len, cfg.c2_len, cfg.objective)
     raise TypeError(f"不支持的配置类型 {type(cfg)}")
 
 
@@ -63,11 +63,13 @@ def _cfg_key(cfg) -> tuple:
 # ---------------------------------------------------------------------------
 
 def _table_path(kind: str, key: tuple) -> Path:
-    """配置键 → 表文件路径（每个算子/配置一张表）。"""
+    """配置键 → 表文件路径（每个算子/配置/目标函数一张表）。"""
     d_list, c1, c2 = key[1], key[2], key[3]
     name = f"{kind}_{_TABLE_VER}_d{'-'.join(map(str, d_list))}_c1-{c1}_c2-{c2}"
     if kind == "sqrt":
         name += f"_{key[4]}"
+    if key[-1] != "max":
+        name += f"_obj-{key[-1]}"
     return _TABLE_DIR / f"{name}.npy"
 
 
@@ -85,12 +87,13 @@ def _full_map_table(kind: str, key: tuple, device: str) -> torch.Tensor:
         patterns = (torch.arange(_FP16_PATTERNS, dtype=torch.int32, device="cpu")
                     .to(torch.int16).view(torch.float16).to(torch.float64))
         d_list, c1_len, c2_len = key[1], key[2], key[3]
+        objective = key[-1]
         if kind == "exp":
-            out = _exp_ref(patterns, ApproxConfig(d_list, c1_len, c2_len))
+            out = _exp_ref(patterns, ApproxConfig(d_list, c1_len, c2_len, objective=objective))
         elif kind == "div":
-            out = _div_ref(patterns, ApproxConfig(d_list, c1_len, c2_len))
+            out = _div_ref(patterns, ApproxConfig(d_list, c1_len, c2_len, objective=objective))
         elif kind == "sqrt":
-            out = _sqrt_ref(patterns, SqrtConfig(d_list, c1_len, c2_len, key[4]))
+            out = _sqrt_ref(patterns, SqrtConfig(d_list, c1_len, c2_len, key[4], objective=objective))
         else:
             raise ValueError(kind)
         values = out.to(torch.float32).cpu()

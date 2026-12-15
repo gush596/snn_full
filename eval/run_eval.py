@@ -1,38 +1,39 @@
 #!/usr/bin/env python3
-"""汇总测评入口：一条命令测试 GLUE / MMLU 多数据集（base vs snn_full 替换）。
+"""汇总测评入口：模型列表 × 数据集列表 × cases × 参数组合 全交叉，CSV 增量汇总。
 
-测评对象对齐 mm4（testfull）与 nonlinearity（dh_softmax）：
-- **GLUE**：bert 系 encoder（textattack/bert-base-uncased-*），7 任务
-  SST-2 / QQP / MNLI-m / QNLI / RTE / MRPC / STS-B，指标自包含（glue_metrics）；
-- **MMLU**：Qwen 系因果 LM（默认 Qwen/Qwen2-0.5B），cais/mmlu 全学科，5-shot
-  选项打分（无单 token 假设，按选项续写 loglikelihood）。
+支持数据集（--datasets，逗号分隔，可混选）：
+- MC 多选（因果 LM：llama / qwen / ...）：mmlu、arc_challenge、arc_easy、
+  winogrande、hellaswag、piqa；
+- GLUE（bert 系任务头）：glue（全部 7 任务）或任务名 SST-2 / QQP / MNLI-m /
+  QNLI / RTE / MRPC / STS-B。
+
+模型列表（--models）：HF 模型名或本地路径（AutoModelForCausalLM 加载）；
+所有模型 × 所有数据集全交叉。GLUE 用任务头检查点（--glue-model 模板），
+不进因果 LM 交叉（一个 HF 因果 LM 无分类头）。
+
+cases（--cases）：base / softmax / norm / mul / snn（=softmax+norm+mul），**all = 全部五种**。
+参数列表（--params）：default 或 4 位码 d1d2t1t2（如 3333、4444）；
+**列表内所有参数组合 × cases × 数据集 × 模型 全部测评**。
+
+每跑出一个结果立即追加到 CSV（--csv，表头自动创建）：
+timestamp, model, suite, dataset, case, params, n, primary, primary_name, metrics, seconds
 
 用法：
-  python3 -m eval.run_eval --suite all --smoke          # 离线冒烟（合成小模型）
-  python3 -m eval.run_eval --suite glue --limit 200     # GLUE 7 任务
-  python3 -m eval.run_eval --suite mmlu --limit 100 --cases base,snn
-  python3 -m eval.run_eval --tasks SST-2,MNLI-m --profile 3333
-
-case（--cases，逗号分隔）：
-  base    原模型
-  softmax 只替换显式 softmax（TorchFunctionMode 拦截）
-  norm    只替换归一化（RMSNorm 风格 + LayerNorm）
-  mul     只替换乘法（nn.Linear / matmul）
-  snn     全部替换（= softmax + norm + mul）
-
-profile（--profile）：default=主配置默认参数；3333 / 4444 =
-(d1,d2,t1,t2) 全 3 / 全 4 的系数模式（乘法 D 列表用 --mul-d）。
-
-结果写 JSON（--out-dir/eval_results.json）+ 控制台表格。
+  python3 -m eval.run_eval --datasets mmlu,arc_challenge,arc_easy,winogrande,hellaswag,piqa \\
+      --models Qwen/Qwen2-0.5B,meta-llama/Llama-3.2-1B --cases all --params 3333,4444 --limit 100
+  python3 -m eval.run_eval --suite all --smoke      # 离线冒烟（合成小模型）
 """
 
 from __future__ import annotations
 
 import argparse
+import csv
+import gc
 import json
 import sys
 import time
 from contextlib import nullcontext
+from datetime import datetime
 from pathlib import Path
 
 import torch
@@ -44,22 +45,21 @@ for _p in (str(HERE.parents[0]), str(HERE)):     # snn_full 根 + eval/ 平铺
 
 import glue_data                                       # noqa: E402  （mm4 兼容层）
 import glue_metrics                                    # noqa: E402
+import mc_datasets                                     # noqa: E402
 from layers.model_replace import replace_model         # noqa: E402
 from snn_ops.config import SnnFullConfig, main_config  # noqa: E402
 
 GLUE_TASKS = ("SST-2", "QQP", "MNLI-m", "QNLI", "RTE", "MRPC", "STS-B")
+CASES = ("base", "softmax", "norm", "mul", "snn")
+SCOPES = {"softmax": "softmax", "norm": "norm", "mul": "mul", "snn": "both"}
 # textattack 检查点用展示名（如 bert-base-uncased-SST-2），与 canonical 名不同
 TEXTATTACK_SUFFIX = {"sst2": "SST-2", "qqp": "QQP", "mnli": "MNLI", "qnli": "QNLI",
                      "rte": "RTE", "mrpc": "MRPC", "stsb": "STS-B"}
-MMLU_SUBJECTS = None            # None = 全部学科
-CASES = ("base", "softmax", "norm", "mul", "snn")
-SCOPES = {"softmax": "softmax", "norm": "norm", "mul": "mul", "snn": "both"}
-LETTERS = "ABCD"
-# 模型头无语义标签名（如 textattack/bert-base-uncased-MNLI 的 LABEL_0/1/2）时的
-# 已知错位表：head 为字母序 contradiction/entailment/neutral，数据集为
-# entailment/neutral/contradiction → 模型下标 i 对应数据集标签 known[i]
-# （mm3 项目同类问题的 KNOWN_LABEL_MAPS 方案，修后 MNLI acc 0.846）。
+# 模型头无语义标签名时的已知错位表（mm3 KNOWN_LABEL_MAPS 方案）
 KNOWN_LABEL_MAPS = {"mnli": (2, 0, 1)}
+
+CSV_FIELDS = ["timestamp", "model", "suite", "dataset", "case", "params",
+              "n", "primary", "primary_name", "metrics", "seconds"]
 
 
 # ---------------------------------------------------------------------------
@@ -69,25 +69,156 @@ KNOWN_LABEL_MAPS = {"mnli": (2, 0, 1)}
 def build_cfg(profile: str, mul_d: tuple) -> SnnFullConfig:
     if profile == "default":
         return main_config(mul_d_list=mul_d)
-    n = {"3333": 3, "4444": 4}[profile]
+    digits = [int(c) for c in profile if c.isdigit()]
+    if len(profile) != 4 or len(digits) != 4 or any(d < 1 or d > 7 for d in digits):
+        raise SystemExit(f"--params 元素须为 'default' 或 4 位码 d1d2t1t2（如 3333/4444/8527），得到 {profile!r}")
+    d1, d2, t1, t2 = digits
     return main_config(
         mul_d_list=mul_d,
-        exp_d_list=(n, n), exp_c1_len=n, exp_c2_len=n,
-        division_d_list=(n, n), division_c1_len=n, division_c2_len=n,
-        sqrt_d_list=(n + 1, n), sqrt_c1_len=n, sqrt_c2_len=n,
+        exp_d_list=(d1, d2), exp_c1_len=t1, exp_c2_len=t2,
+        division_d_list=(d1, d2), division_c1_len=t1, division_c2_len=t2,
+        sqrt_d_list=(d1 + 1, d2), sqrt_c1_len=t1, sqrt_c2_len=t2,
         sqrt_scale_mode="x4",
     )
 
 
+class CsvLog:
+    """增量 CSV：每结果立即追加（append + flush）。"""
+
+    def __init__(self, path: str):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.fresh = not self.path.exists() or self.path.stat().st_size == 0
+
+    def append(self, **row):
+        with self.path.open("a", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=CSV_FIELDS)
+            if self.fresh:
+                w.writeheader()
+                self.fresh = False
+            w.writerow({k: row.get(k, "") for k in CSV_FIELDS})
+            f.flush()
+
+
 # ---------------------------------------------------------------------------
-# GLUE
+# MC 多选打分
 # ---------------------------------------------------------------------------
 
-def run_glue(args, cfg, device):
+@torch.inference_mode()
+def score_choices(model, tokenizer, prompt: str, conts: list, device):
+    """各选项续写的 loglikelihood → (ll, ll_norm, n_tokens)。"""
+    import torch.nn.functional as F
+    prompt_ids = tokenizer.encode(prompt, add_special_tokens=False)
+    conts_ids = [tokenizer.encode(c, add_special_tokens=False) for c in conts]
+    if all(len(c) == 1 for c in conts_ids):        # 单 token 快速路径：一次前向
+        out = model(input_ids=torch.tensor([prompt_ids], device=device),
+                    use_cache=False, logits_to_keep=1)
+        logp = F.log_softmax(out.logits[0, -1].float(), -1)
+        ll = [float(logp[c[0]]) for c in conts_ids]
+        return ll, ll, [1] * len(conts)
+    ll, ntok = [], []
+    for cont in conts_ids:
+        full = prompt_ids + cont
+        out = model(input_ids=torch.tensor([full], device=device), use_cache=False)
+        logp = F.log_softmax(out.logits[0].float(), -1)
+        s = 0.0
+        for k, tok in enumerate(cont):
+            s += float(logp[len(prompt_ids) + k - 1][tok])
+        ll.append(s)
+        ntok.append(len(cont))
+    ll_norm = [s / max(n, 1) for s, n in zip(ll, ntok)]
+    return ll, ll_norm, ntok
+
+
+def eval_mc(model, tokenizer, examples, device) -> dict:
+    correct = correct_norm = n_norm = 0
+    for e in examples:
+        ll, ll_norm, _ = score_choices(model, tokenizer, e.prompt, e.choices, device)
+        correct += int(ll.index(max(ll)) == e.label)
+        if e.report_norm:
+            n_norm += 1
+            correct_norm += int(ll_norm.index(max(ll_norm)) == e.label)
+    metrics = {"accuracy": correct / max(len(examples), 1)}
+    if n_norm:
+        metrics["accuracy_norm"] = correct_norm / n_norm
+    return metrics
+
+
+# ---------------------------------------------------------------------------
+# 模型加载（因果 LM，llama / qwen / ...；模型名或本地路径均可）
+# ---------------------------------------------------------------------------
+
+def load_causal(model_name: str, device, dtype_arg: str):
     import transformers
-    rows_out = {}
-    tasks = [t.strip() for t in args.tasks.split(",")] if args.tasks else list(GLUE_TASKS)
-    for task in tasks:
+    dtype = {"fp32": torch.float32, "bf16": torch.bfloat16, "fp16": torch.float16,
+             "auto": (torch.bfloat16 if str(device) == "cuda" else torch.float16)}[dtype_arg]
+    tokenizer = transformers.AutoTokenizer.from_pretrained(model_name)
+    model = transformers.AutoModelForCausalLM.from_pretrained(
+        model_name, attn_implementation="eager", dtype=dtype,
+    ).to(device).eval()
+    return model, tokenizer
+
+
+def free_model(model):
+    del model
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+# ---------------------------------------------------------------------------
+# MC 套件主循环
+# ---------------------------------------------------------------------------
+
+def run_mc(args, csvlog: CsvLog, device):
+    for model_name in args.models:
+        if args.smoke:
+            import transformers
+            tokenizer = _SmokeTokenizer()
+            config = transformers.GPT2Config(
+                vocab_size=tokenizer.vocab_size, n_positions=256, n_embd=32,
+                n_layer=2, n_head=2, attn_implementation="eager")
+            model = transformers.AutoModelForCausalLM.from_config(config).to(device).eval()
+            model_label = f"{model_name}(smoke)" if model_name else "tiny-gpt2(synthetic)"
+        else:
+            model, tokenizer = load_causal(model_name, device, args.dtype)
+            model_label = model_name
+
+        for ds_name in args.mc_datasets:
+            kw = {"shots": args.shots} if ds_name == "mmlu" else {}
+            examples = mc_datasets.smoke_examples(ds_name, n=args.limit or 16) if args.smoke \
+                else mc_datasets.load_mc(ds_name, limit=args.limit, **kw)
+            for case in args.cases:
+                for params in args.params_list:
+                    cfg = build_cfg(params, args.mul_d)
+                    t0 = time.perf_counter()
+                    ctx = nullcontext() if case == "base" else \
+                        replace_model(model, cfg, scope=SCOPES[case])
+                    with ctx:
+                        metrics = eval_mc(model, tokenizer, examples, device)
+                    seconds = round(time.perf_counter() - t0, 2)
+                    primary = metrics.get("accuracy_norm", metrics["accuracy"])
+                    p_name = "accuracy_norm" if "accuracy_norm" in metrics else "accuracy"
+                    csvlog.append(
+                        timestamp=datetime.now().isoformat(timespec="seconds"),
+                        model=model_label, suite="mc", dataset=ds_name, case=case,
+                        params=params, n=len(examples), primary=round(primary, 4),
+                        primary_name=p_name, metrics=json.dumps(metrics), seconds=seconds)
+                    extra = f" acc_norm={metrics['accuracy_norm']:.4f}" \
+                        if "accuracy_norm" in metrics else ""
+                    print(f"  [{model_label}] {ds_name:<14} {case:<8} {params:<8}"
+                          f" acc={metrics['accuracy']:.4f}{extra}  ({seconds}s)")
+        if not args.smoke:
+            free_model(model)
+
+
+# ---------------------------------------------------------------------------
+# GLUE 套件（bert 系任务头，不进因果 LM 交叉）
+# ---------------------------------------------------------------------------
+
+def run_glue(args, csvlog: CsvLog, device):
+    import transformers
+    for task in args.glue_tasks:
         canon, split = glue_metrics.normalize_task(task)
         regression = glue_metrics.GLUE_TASKS[canon]["regression"]
         if args.smoke:
@@ -105,210 +236,89 @@ def run_glue(args, cfg, device):
                 checkpoint, attn_implementation="eager", dtype=torch.float32,
             ).to(device).eval()
 
-        case_scores = {}
         for case in args.cases:
-            t0 = time.perf_counter()
-            ctx = nullcontext({}) if case == "base" else \
-                replace_model(model, cfg, scope=SCOPES[case])
-            with ctx:
-                preds = glue_data.predict(model, batches, device, regression)
-            if not regression:
-                mapping = glue_data.semantic_label_map(model, task) if not args.smoke else None
-                if mapping is None and not args.smoke:
-                    mapping = KNOWN_LABEL_MAPS.get(canon)
-                if mapping:
-                    preds = [mapping[p] for p in preds]
-            metrics = glue_metrics.compute_metrics(task, labels, preds)
-            case_scores[case] = {"metrics": metrics,
-                                 "seconds": round(time.perf_counter() - t0, 2)}
-        base = case_scores["base"]["metrics"]
-        for case in args.cases:
-            case_scores[case]["delta"] = {
-                k: round(case_scores[case]["metrics"][k] - base.get(k, 0.0), 4)
-                for k in case_scores[case]["metrics"]
-            }
-        rows_out[task] = {"model": checkpoint, "split": split, "n": len(labels),
-                          "cases": case_scores}
-        _print_glue_row(task, rows_out[task])
-    return rows_out
-
-
-def _print_glue_row(task, row):
-    print(f"\n[glue] {task}  n={row['n']}  model={row['model']}")
-    for case, res in row["cases"].items():
-        m = "  ".join(f"{k}={v:.4f}" for k, v in res["metrics"].items())
-        print(f"  {case:<8} {m}")
+            for params in args.params_list:
+                cfg = build_cfg(params, args.mul_d)
+                t0 = time.perf_counter()
+                ctx = nullcontext() if case == "base" else \
+                    replace_model(model, cfg, scope=SCOPES[case])
+                with ctx:
+                    preds = glue_data.predict(model, batches, device, regression)
+                if not regression:
+                    mapping = None if args.smoke else \
+                        (glue_data.semantic_label_map(model, task) or KNOWN_LABEL_MAPS.get(canon))
+                    if mapping:
+                        preds = [mapping[p] for p in preds]
+                metrics = glue_metrics.compute_metrics(task, labels, preds)
+                seconds = round(time.perf_counter() - t0, 2)
+                p_name = "pearson" if regression else "acc"
+                primary = metrics.get(p_name, next(iter(metrics.values())))
+                csvlog.append(
+                    timestamp=datetime.now().isoformat(timespec="seconds"),
+                    model=checkpoint, suite="glue", dataset=task, case=case,
+                    params=params, n=len(labels), primary=round(primary, 4),
+                    primary_name=p_name, metrics=json.dumps(metrics), seconds=seconds)
+                m = "  ".join(f"{k}={v:.4f}" for k, v in metrics.items())
+                print(f"  [{checkpoint}] {task:<8} {case:<8} {params:<8} {m}  ({seconds}s)")
+        if not args.smoke:
+            free_model(model)
 
 
 # ---------------------------------------------------------------------------
-# MMLU
+# 冒烟 tokenizer（离线）
 # ---------------------------------------------------------------------------
 
 class _SmokeTokenizer:
-    """空白分词的最小 tokenizer（--smoke 用，不下载任何东西）。"""
-
     def __init__(self, vocab_size=512):
         self.vocab_size = vocab_size
         self.eos_token_id = 0
         self.pad_token_id = 0
 
     def encode(self, text, add_special_tokens=False):
-        toks = [1 + (hash(w) % (self.vocab_size - 2)) for w in text.split()]
-        return toks or [1]
-
-    def __call__(self, texts, padding=True, truncation=True, max_length=None,
-                 return_tensors="pt"):
-        ids = [self.encode(t) for t in texts]
-        if truncation and max_length:
-            ids = [i[:max_length] for i in ids]
-        length = max(len(i) for i in ids)
-        input_ids, mask = [], []
-        for i in ids:
-            pad = [self.pad_token_id] * (length - len(i))
-            input_ids.append(i + pad)
-            mask.append([1] * len(i) + pad)
-        return {"input_ids": torch.tensor(input_ids),
-                "attention_mask": torch.tensor(mask)}
-
-
-def mmlu_examples(subjects, limit):
-    """cais/mmlu：dev 做 few-shot 示例，test 做评测。"""
-    from datasets import load_dataset
-    ds = load_dataset("cais/mmlu", "all")
-    dev, test = ds["dev"], ds["test"]
-    if subjects:
-        want = {s.strip() for s in subjects}
-        test = test.filter(lambda e: e["subject"] in want)
-        dev = dev.filter(lambda e: e["subject"] in want)
-    if limit:
-        test = test.select(range(min(limit, len(test))))
-    demos = {}
-    for e in dev:
-        demos.setdefault(e["subject"], []).append(e)
-    return test, demos
-
-
-def question_text(example):
-    options = "\n".join(f"{l}. {c}" for l, c in zip(LETTERS, example["choices"]))
-    return f"{example['question'].strip()}\n{options}\nAnswer:"
-
-
-def prompt_prefix(subject, demonstrations):
-    title = subject.replace("_", " ")
-    header = f"The following are multiple choice questions (with answers) about {title}.\n\n"
-    shots = [f"{question_text(e)} {LETTERS[e['answer']]}\n\n" for e in demonstrations]
-    return header + "".join(shots)
-
-
-@torch.inference_mode()
-def score_choices(model, tokenizer, prompt, device):
-    """各选项续写的 loglikelihood，返回预测下标（0..3）。"""
-    prompt_ids = tokenizer.encode(prompt, add_special_tokens=False)
-    conts = [tokenizer.encode(f" {l}", add_special_tokens=False) for l in LETTERS]
-    one_tok = all(len(c) == 1 for c in conts)
-    if one_tok:
-        full = prompt_ids + [c[0] for c in conts[:1]]        # 只需 prompt 末端 logits
-        input_ids = torch.tensor([prompt_ids], device=device)
-        out = model(input_ids=input_ids, use_cache=False, logits_to_keep=1)
-        logits = out.logits[0, -1].float()
-        import torch.nn.functional as F
-        scores = [float(F.log_softmax(logits, -1)[c[0]]) for c in conts]
-        return scores.index(max(scores))
-    scores = []
-    for cont in conts:
-        full = prompt_ids + cont
-        input_ids = torch.tensor([full], device=device)
-        out = model(input_ids=input_ids, use_cache=False)
-        logits = out.logits[0].float()
-        import torch.nn.functional as F
-        logp = 0.0
-        for k, tok in enumerate(cont):
-            pos = len(prompt_ids) + k - 1
-            logp += float(F.log_softmax(logits[pos], -1)[tok])
-        scores.append(logp)
-    return scores.index(max(scores))
-
-
-def run_mmlu(args, cfg, device):
-    import transformers
-    if args.smoke:
-        tokenizer = _SmokeTokenizer()
-        config = transformers.GPT2Config(
-            vocab_size=tokenizer.vocab_size, n_positions=256, n_embd=32,
-            n_layer=2, n_head=2, attn_implementation="eager",
-        )
-        model = transformers.AutoModelForCausalLM.from_config(config).to(device).eval()
-        checkpoint = "tiny-gpt2(synthetic)"
-        test, demos = _smoke_mmlu_data(args.limit or 16)
-    else:
-        checkpoint = args.mmlu_model
-        tokenizer = transformers.AutoTokenizer.from_pretrained(checkpoint)
-        dtype = {"fp32": torch.float32, "bf16": torch.bfloat16,
-                 "fp16": torch.float16, "auto":
-                 (torch.float16 if str(device) == "cpu" else torch.float16)}[args.dtype]
-        model = transformers.AutoModelForCausalLM.from_pretrained(
-            checkpoint, attn_implementation="eager", dtype=dtype,
-        ).to(device).eval()
-        test, demos = mmlu_examples(args.tasks.split(",") if args.tasks else MMLU_SUBJECTS,
-                                    args.limit)
-
-    case_scores = {}
-    for case in args.cases:
-        t0 = time.perf_counter()
-        correct = 0
-        ctx = nullcontext({}) if case == "base" else \
-            replace_model(model, cfg, scope=SCOPES[case])
-        with ctx:
-            for e in test:
-                prefix = prompt_prefix(e["subject"], demos.get(e["subject"], [])[:args.shots])
-                pred = score_choices(model, tokenizer, prefix + question_text(e), device)
-                correct += int(pred == e["answer"])
-        acc = correct / max(len(test), 1)
-        case_scores[case] = {"metrics": {"accuracy": acc},
-                             "seconds": round(time.perf_counter() - t0, 2)}
-    base = case_scores["base"]["metrics"]["accuracy"]
-    for case in args.cases:
-        case_scores[case]["delta"] = {"accuracy": round(
-            case_scores[case]["metrics"]["accuracy"] - base, 4)}
-    row = {"model": checkpoint, "n": len(test), "shots": args.shots, "cases": case_scores}
-    print(f"\n[mmlu] n={len(test)}  model={checkpoint}  shots={args.shots}")
-    for case, res in case_scores.items():
-        print(f"  {case:<8} accuracy={res['metrics']['accuracy']:.4f}")
-    return row
-
-
-def _smoke_mmlu_data(n):
-    """合成 MMLU 风格数据（离线冒烟）。"""
-    subjects = ["abstract_algebra", "anatomy"]
-    test = [{"subject": subjects[i % 2],
-             "question": f"Which value solves problem number {i}?",
-             "choices": [f"{i}", f"{i + 1}", f"{i + 2}", f"{i + 3}"],
-             "answer": i % 4} for i in range(n)]
-    demos = {s: [{"subject": s, "question": f"Demo question {j}?",
-                  "choices": ["one", "two", "three", "four"], "answer": j % 4}
-                 for j in range(3)] for s in subjects}
-    return test, demos
+        return [1 + (hash(w) % (self.vocab_size - 2)) for w in text.split()] or [1]
 
 
 # ---------------------------------------------------------------------------
 # 主入口
 # ---------------------------------------------------------------------------
 
+def parse_datasets(spec: str):
+    """数据集列表 → (mc_names, glue_tasks)。"""
+    items = [s.strip() for s in spec.split(",") if s.strip()]
+    mc, glue = [], []
+    for it in items:
+        low = it.lower()
+        if low == "all":
+            mc += list(mc_datasets.MC_DATASETS)
+            glue += list(GLUE_TASKS)
+        elif low == "glue":
+            glue += list(GLUE_TASKS)
+        elif low in mc_datasets.LOADERS:
+            mc.append(low)
+        else:
+            canon, _ = glue_metrics.normalize_task(it)
+            glue.append(it if it in GLUE_TASKS else
+                        next((g for g in GLUE_TASKS
+                              if glue_metrics.normalize_task(g)[0] == canon), it))
+    return list(dict.fromkeys(mc)), list(dict.fromkeys(glue))
+
+
 def main():
     ap = argparse.ArgumentParser(
-        description="snn_full 汇总测评：一条命令测试 GLUE / MMLU 多数据集",
+        description="snn_full 汇总测评：模型 × 数据集 × cases × 参数组合全交叉，CSV 增量汇总",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter)
-    ap.add_argument("--suite", default="all", choices=("glue", "mmlu", "all"))
-    ap.add_argument("--tasks", default=None,
-                    help="逗号分隔：GLUE 任务名（如 SST-2,MNLI-m）或 MMLU 学科；默认全部")
-    ap.add_argument("--cases", default="base,snn", help=f"逗号分隔，可选 {list(CASES)}")
-    ap.add_argument("--profile", default="default", choices=("default", "3333", "4444"),
-                    help="算子参数配置（(d1,d2,t1,t2) 全 3 / 全 4 / 默认）")
+    ap.add_argument("--datasets", default=",".join(mc_datasets.MC_DATASETS),
+                    help="逗号分隔：mmlu/arc_challenge/arc_easy/winogrande/hellaswag/piqa/"
+                         "glue 或 GLUE 任务名；all = 全部")
+    ap.add_argument("--models", default="Qwen/Qwen2-0.5B",
+                    help="逗号分隔的模型名或本地路径（因果 LM）")
+    ap.add_argument("--cases", default="base,snn",
+                    help=f"逗号分隔，可选 {list(CASES)} 或 all（=全部五种）")
+    ap.add_argument("--params", default="default",
+                    help="逗号分隔的参数组合列表：default 或 4 位码（3333/4444/...），全交叉")
     ap.add_argument("--mul-d", default="3,3", help="乘法 D 列表（逗号分隔）")
-    ap.add_argument("--glue-model", default="textattack/bert-base-uncased-{task}",
-                    help="GLUE 模型模板，{task} 为规范任务名")
-    ap.add_argument("--mmlu-model", default="Qwen/Qwen2-0.5B")
-    ap.add_argument("--limit", type=int, default=None, help="每任务样本上限")
+    ap.add_argument("--glue-model", default="textattack/bert-base-uncased-{task}")
+    ap.add_argument("--limit", type=int, default=None, help="每数据集样本上限")
     ap.add_argument("--shots", type=int, default=5, help="MMLU few-shot 数")
     ap.add_argument("--batch-size", type=int, default=16)
     ap.add_argument("--max-length", type=int, default=256)
@@ -316,35 +326,40 @@ def main():
     ap.add_argument("--device", default=None, help="cpu / cuda（默认自动）")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--smoke", action="store_true", help="离线冒烟（合成小模型，不下载）")
-    ap.add_argument("--out-dir", default=str(HERE / "results"))
+    ap.add_argument("--csv", default=str(HERE / "results" / "eval_results.csv"),
+                    help="结果 CSV（每结果即时追加）")
     args = ap.parse_args()
 
-    args.cases = [c.strip() for c in args.cases.split(",") if c.strip()]
-    unknown = [c for c in args.cases if c not in CASES]
+    cases = [c.strip() for c in args.cases.split(",") if c.strip()]
+    if "all" in cases:
+        cases = list(CASES)
+    unknown = [c for c in cases if c not in CASES]
     if unknown:
-        raise SystemExit(f"未知 case: {unknown}；可选: {list(CASES)}")
+        raise SystemExit(f"未知 case: {unknown}；可选 {list(CASES)} 或 all")
+    args.cases = cases
+    args.models = [m.strip() for m in args.models.split(",") if m.strip()]
+    args.params_list = [p.strip() for p in args.params.split(",") if p.strip()]
+    args.mul_d = tuple(int(x) for x in args.mul_d.split(","))
+    args.mc_datasets, args.glue_tasks = parse_datasets(args.datasets)
+
     device = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu"))
     torch.manual_seed(args.seed)
+    csvlog = CsvLog(args.csv)
 
-    mul_d = tuple(int(x) for x in args.mul_d.split(","))
-    cfg = build_cfg(args.profile, mul_d)
-    print(f"suite={args.suite} cases={args.cases} profile={args.profile} device={device}")
-    print(cfg.summary())
+    n_jobs = (len(args.models) * len(args.mc_datasets) * len(args.cases) * len(args.params_list)
+              + len(args.glue_tasks) * len(args.cases) * len(args.params_list))
+    print(f"测评计划：{n_jobs} 组（models={args.models} mc={args.mc_datasets} "
+          f"glue={args.glue_tasks} cases={args.cases} params={args.params_list}）")
+    print(f"device={device}  CSV={args.csv}")
+    print(build_cfg(args.params_list[0], args.mul_d).summary())
 
-    results = {"config": {k: v for k, v in vars(args).items() if k != "out_dir"},
-               "device": str(device)}
     t0 = time.perf_counter()
-    if args.suite in ("glue", "all"):
-        results["glue"] = run_glue(args, cfg, device)
-    if args.suite in ("mmlu", "all"):
-        results["mmlu"] = run_mmlu(args, cfg, device)
-    results["total_seconds"] = round(time.perf_counter() - t0, 1)
-
-    out = Path(args.out_dir)
-    out.mkdir(parents=True, exist_ok=True)
-    path = out / "eval_results.json"
-    path.write_text(json.dumps(results, indent=2, ensure_ascii=False))
-    print(f"\n总耗时 {results['total_seconds']}s，结果已写 {path}")
+    if args.mc_datasets:
+        run_mc(args, csvlog, device)
+    if args.glue_tasks:
+        run_glue(args, csvlog, device)
+    print(f"\n总耗时 {round(time.perf_counter() - t0, 1)}s；"
+          f"共 {n_jobs} 行结果已增量写入 {args.csv}")
 
 
 if __name__ == "__main__":

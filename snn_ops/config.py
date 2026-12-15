@@ -41,6 +41,8 @@ class ApproxConfig:
     d_list: tuple = (3, 7)
     c1_len: int = 7                 # 一次项取位宽度（"c1 的长度"）
     c2_len: int = 7                 # 二次项取位宽度（"c2 的长度"）
+    # 拟合目标："max" 最小化最大误差（默认）；"rms" 最小化均方根误差
+    objective: str = field(default="max", kw_only=True)
 
     @property
     def mode(self) -> str:
@@ -49,6 +51,8 @@ class ApproxConfig:
     def __post_init__(self):
         if len(self.d_list) not in (1, 2):
             raise ValueError(f"指数/除法/根号的 D 列表只能有 1 或 2 个元素，得到 {self.d_list!r}")
+        if self.objective not in ("max", "rms"):
+            raise ValueError(f"objective 只能是 'max' 或 'rms'，得到 {self.objective!r}")
 
 
 @dataclass(frozen=True)
@@ -89,8 +93,9 @@ class SnnFullConfig:
         lines.append(f"  乘法 D 列表={list(self.mul.d_list)} (T={self.mul.periods}) 进位舍入={self.mul.use_round}")
         for name, cfg in (("指数", self.exp), ("除法", self.division), ("根号", self.sqrt)):
             extra = f" 缩放={cfg.scale_mode}" if isinstance(cfg, SqrtConfig) else ""
+            obj = "" if cfg.objective == "max" else f" 目标={cfg.objective}"
             lines.append(f"  {name}: D={list(cfg.d_list)} 模式={cfg.mode}"
-                         f" c1_len={cfg.c1_len} c2_len={cfg.c2_len}{extra}")
+                         f" c1_len={cfg.c1_len} c2_len={cfg.c2_len}{extra}{obj}")
         return "\n".join(lines)
 
 
@@ -120,6 +125,7 @@ def main_config(
     sqrt_c1_len: int = 7,
     sqrt_c2_len: int = 7,
     sqrt_scale_mode: str = "x4",
+    objective: str = "max",
 ) -> SnnFullConfig:
     """唯一主入口：集中设置所有替换开关与算子参数。"""
     return SnnFullConfig(
@@ -131,7 +137,9 @@ def main_config(
         replace_silu=replace_silu,
         silu_replace_mul=silu_replace_mul,
         mul=MulConfig(tuple(mul_d_list), mul_use_round),
-        exp=ApproxConfig(tuple(exp_d_list), exp_c1_len, exp_c2_len),
-        division=ApproxConfig(tuple(division_d_list), division_c1_len, division_c2_len),
-        sqrt=SqrtConfig(tuple(sqrt_d_list), sqrt_c1_len, sqrt_c2_len, sqrt_scale_mode),
+        exp=ApproxConfig(tuple(exp_d_list), exp_c1_len, exp_c2_len, objective=objective),
+        division=ApproxConfig(tuple(division_d_list), division_c1_len, division_c2_len,
+                              objective=objective),
+        sqrt=SqrtConfig(tuple(sqrt_d_list), sqrt_c1_len, sqrt_c2_len, sqrt_scale_mode,
+                        objective=objective),
     )

@@ -7,7 +7,9 @@
 - 先取一阶/二阶导数系数的全域范围（max|C1|、max|C2|），按 2^n（n 整数）缩放，
   使整数码值落在 0..2^d2-1（d2 = 系数整数位宽）；
 - C0 限定 FP16，m1/m2 按运行时取位规则（LOD 后 c1_len / c2_len 位截取，
-  合并求值 P = C0 + t1·(C1 + C2·t2)，见 exp.eval_coeff_poly）重新搜索最小最大误差；
+  合并求值 P = C0 + t1·(C1 + C2·t2)，见 exp.eval_coeff_poly）重新搜索最优；
+- 目标函数可选（objective）："max" = 最小化最大误差（默认，原行为），
+  "rms" = 最小化均方根误差（平均误差更优时可切换）；两者都以最大误差作平局裁决；
 - 搜索采用完整枚举（分块向量化），保证最优（原脚本为必要条件剪枝）。
 """
 
@@ -38,6 +40,8 @@ class FitResult:
     max_error: float
     scale1: int         # C1 = c1_int × 2^-scale1
     scale2: int         # C2 = c2_int × 2^-scale2
+    objective: str = "max"
+    rms_error: float = 0.0
 
 
 def _derivative_ranges(func, d1: int, domain):
@@ -51,13 +55,18 @@ def _derivative_ranges(func, d1: int, domain):
     return float(np.max(np.abs(d1f)) * U), float(np.max(np.abs(d2f)) * 0.5 * U * U)
 
 
-def fit_quadratic(func, d1: int, d2: int, c1_len: int, c2_len: int, domain=(0.0, 1.0)) -> FitResult:
+def fit_quadratic(func, d1: int, d2: int, c1_len: int, c2_len: int,
+                  domain=(0.0, 1.0), objective: str = "max") -> FitResult:
     """对 func 在 domain 上做分段二次拟合，返回每段 CoeffRow。
 
     参数语义与用户约定一致：D=[d1,d2]，d1 选段、d2 系数整数位宽（区间缩放到
     0..2^d2-1），c1_len/c2_len 为一次项、二次项取位长度。
+    objective："max"（最小化最大误差，默认）或 "rms"（最小化均方根误差）。
     """
     from .exp import CoeffRow
+
+    if objective not in ("max", "rms"):
+        raise ValueError(f"objective 只能是 'max' 或 'rms'，得到 {objective!r}")
 
     d1, d2 = int(d1), int(d2)
     segs = 1 << d1
@@ -82,11 +91,11 @@ def fit_quadratic(func, d1: int, d2: int, c1_len: int, c2_len: int, domain=(0.0,
                    + func(np.array([mid_x - h]))[0]) / (h * h)
     sign1 = -1 if d1_mid < 0 else 1          # C1 固定符号（倒数为负、指数/根号为正）
     sign2 = -1 if d2_mid < 0 else 1          # C2 固定符号（根号为负、指数/倒数为正）
-    rows, max_err = [], 0.0
+    rows, max_err, rms_acc = [], 0.0, 0.0
     for seg in range(segs):
         a = lo + (hi - lo) * seg / segs
         f = func(a + t * U)
-        # 完整枚举 (m1, m2)，块向量化；评估 = 运行时取位规则下的最大误差
+        # 完整枚举 (m1, m2)，块向量化；评估 = 运行时取位规则下的误差
         best = None
         for m2 in range(levels + 1):
             c2 = sign2 * m2 * s2
@@ -98,14 +107,37 @@ def fit_quadratic(func, d1: int, d2: int, c1_len: int, c2_len: int, domain=(0.0,
             rmax = r.max(axis=1)
             half = (rmax - rmin) / 2
             mid = (rmax + rmin) / 2
-            c0 = _fp16(-mid)
-            err = half + np.abs(c0 + mid)
-            j = int(np.argmin(err))
-            cand = (float(err[j]), float(c0[j]), int(j), m2)
-            if best is None or cand[0] < best[0]:
+            if objective == "max":
+                c0 = _fp16(-mid)
+                err = half + np.abs(c0 + mid)
+                rms = np.sqrt(np.mean((r + c0[:, None]) ** 2, axis=1))
+                j = int(np.argmin(err))
+                cand = (float(err[j]), float(rms[j]), float(c0[j]), int(j), m2)
+            else:   # "rms"：c0 候选 = -mean 的 FP16 邻域 + minimax 解（兼顾 max）
+                mean_r = r.mean(axis=1)
+                c0_cand = np.stack([
+                    _fp16(-mid),
+                    _fp16(-mean_r),
+                    _fp16(-mean_r * (1 - 2.0 ** -11)),
+                    _fp16(-mean_r * (1 + 2.0 ** -11)),
+                ], axis=1)                       # [n_m1, 4]
+                resid = r[:, None, :] + c0_cand[:, :, None]      # [n_m1, 4, n_t]
+                rms = np.sqrt(np.mean(resid ** 2, axis=2))
+                maxe = np.abs(resid).max(axis=2)
+                order = np.lexsort((maxe.ravel(), rms.ravel()))   # rms 主序，max 平局裁决
+                flat = order[0]
+                jm, kc = divmod(int(flat), c0_cand.shape[1])
+                cand = (float(maxe[jm, kc]), float(rms[jm, kc]),
+                        float(c0_cand[jm, kc]), int(jm), m2)
+            if best is None:
                 best = cand
-        err, c0, m1, m2 = best
+            elif ((cand[1], cand[0]) < (best[1], best[0])) if objective == "rms" \
+                    else (cand[0] < best[0]):
+                best = cand
+        err, rms_v, c0, m1, m2 = best
         rows.append(CoeffRow(c0=c0, c1_int=int(sign1) * m1, c2_int=int(sign2) * m2,
                              scale1=scale1, scale2=scale2))
         max_err = max(max_err, err)
-    return FitResult(rows=rows, max_error=max_err, scale1=scale1, scale2=scale2)
+        rms_acc = max(rms_acc, rms_v)
+    return FitResult(rows=rows, max_error=max_err, scale1=scale1, scale2=scale2,
+                     objective=objective, rms_error=rms_acc)

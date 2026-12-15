@@ -226,7 +226,7 @@ def exp_value(delta: torch.Tensor, cfg: ApproxConfig, style: str = "v2") -> torc
     n = n + icarry
     seg = f_bits >> w
     rest = f_bits & ((1 << w) - 1)
-    rows = _rows_to_tensors(exp_rows(d1, d2, cfg.c1_len, cfg.c2_len), str(device))
+    rows = _rows_to_tensors(exp_rows(d1, d2, cfg.c1_len, cfg.c2_len, cfg.objective), str(device))
     value = _eval_coeff_poly(rows, seg, rest, w, cfg.c1_len, cfg.c2_len)
     return _pack_exp(value, n)
 
@@ -256,7 +256,7 @@ def div_value(x: torch.Tensor, cfg: ApproxConfig, style: str = "v2") -> torch.Te
     f_bits = m_bits & 0x3FF
     seg = f_bits >> w
     rest = f_bits & ((1 << w) - 1)
-    rows = _rows_to_tensors(division_rows(d1, d2, cfg.c1_len, cfg.c2_len), str(device))
+    rows = _rows_to_tensors(division_rows(d1, d2, cfg.c1_len, cfg.c2_len, cfg.objective), str(device))
     value = _eval_coeff_poly(rows, seg, rest, w, cfg.c1_len, cfg.c2_len)
     out = _ldexp(value, 1 - e)
     half_scale = _ldexp(torch.ones_like(out), -e)              # FP16 尾数舍入到 2
@@ -311,7 +311,7 @@ def sqrt_value(x: torch.Tensor, cfg: SqrtConfig, style: str = "v2") -> torch.Ten
             w = 10 - d1
             seg = mant >> w
             rest = mant & ((1 << w) - 1)
-            rows = _rows_to_tensors(sqrt_rows(d1, d2, cfg.c1_len, cfg.c2_len, "x2"), str(device))
+            rows = _rows_to_tensors(sqrt_rows(d1, d2, cfg.c1_len, cfg.c2_len, "x2", cfg.objective), str(device))
             value = _eval_coeff_poly(rows, seg, rest, w, cfg.c1_len, cfg.c2_len)
             upper = (e_field == 16).to(torch.float64)
             value = value * torch.where(upper == 1, torch.full_like(value, SQRT2_FP16),
@@ -323,6 +323,6 @@ def sqrt_value(x: torch.Tensor, cfg: SqrtConfig, style: str = "v2") -> torch.Ten
             address = (e0 << half) | j
             w = 10 - half
             rest = mant & ((1 << w) - 1)
-            rows = _rows_to_tensors(sqrt_rows(d1, d2, cfg.c1_len, cfg.c2_len, "x4"), str(device))
+            rows = _rows_to_tensors(sqrt_rows(d1, d2, cfg.c1_len, cfg.c2_len, "x4", cfg.objective), str(device))
             value = _eval_coeff_poly(rows, address, rest, w, cfg.c1_len, cfg.c2_len)
     return _f16_round_half_up(_ldexp(value, k))

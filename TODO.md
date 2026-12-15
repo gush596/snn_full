@@ -121,6 +121,28 @@
   ③ **对比图**（`analysis/plot_operator_curves.py`，每算子一张 5 线：真值 + 2222/3333/4444/6666，
   缩放域全 FP16 输入）：`analysis/out/curve_{exp,div,sqrt}.png`。
 
+## 七、拟合目标 RMS 选项 + 测评扩展（2026-12-15）
+
+- [x] **fitting 双目标**（`objective="max"|"rms"`，默认 max 保持旧行为）：rms = 最小化均方根误差，
+  c0 候选 = -mean 的 FP16 邻域 + minimax 解；max/rms 均以另一指标平局裁决。
+  贯通 config（ApproxConfig.objective，kw_only）/ tables / torch_ops / gpu_map 表名。
+  对比（`analysis/compare_objective.py`，含 nonlinearity 对照）：rms 目标 mean/rms 误差
+  普遍更优（3333 1/x mean 1.75→1.47e-3、√x 8.2→7.3e-4、2^δ 1.86→1.58e-3），
+  max 误差代价小（1/x +6~14%，3333 √x/2^δ 反降）；两目标均全面优于 nonlinearity。
+  图：`analysis/out/objective_{3333,4444}.png` + `objective_summary.png`。
+  **待用户确认**：默认目标是否切到 rms（若切需同步放宽测试误差界）。
+- [x] **测评扩展**（`eval/`）：
+  - 新增 MC 数据集套件（`eval/mc_datasets.py`）：arc_challenge / arc_easy / winogrande /
+    hellaswag / piqa + mmlu，lm-eval 惯例 prompt + 选项 loglikelihood 打分（单 token 快速路径，
+    arc/hellaswag 同时报告 acc_norm）；datasets 5.x hub 名兼容；smoke 合成示例；
+  - `eval/run_eval.py` 重写：**模型列表（--models，模型名或本地路径）× 数据集列表（--datasets）
+    × cases（含 all=五种全测）× 参数列表（--params，default/4 位码 d1d2t1t2）全交叉**，
+    支持 llama/qwen 等任意因果 LM；GLUE 保留任务头检查点链路；
+  - **CSV 增量汇总**（--csv，默认 eval/results/eval_results.csv）：每结果即时 append+flush，
+    列：timestamp,model,suite,dataset,case,params,n,primary,primary_name,metrics,seconds。
+
+---
+
 ### 进度日志
 
 - 2026-12-11：完成现状调研（两仓库核心实现梳理完毕），建立本 TODO 与仓库骨架。
@@ -184,3 +206,4 @@
 - 2026-12-14（阶段6）：**GPU 映射版 + 模型替换 + 汇总测评完成**（详见「六」小节）；
   全套测试（含新增 test_gpu_map / test_model_replace）无回归。
 - **下一步**：真模型端到端评测（GLUE/MMLU 链路已在 eval/run_eval 就绪，待跑全量数据）、README/文档完善。
+- 2026-12-15（拟合目标 + 测评扩展）：详见「七」小节；待用户确认默认目标切换。
