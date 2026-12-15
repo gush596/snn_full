@@ -38,6 +38,7 @@ from .torch_ops import sqrt_value as _sqrt_ref
 
 _FP16_PATTERNS = 1 << 16
 _TABLE_DIR = Path(__file__).resolve().parent / "gpu_tables"
+_TABLE_VER = "v2"          # 表语义版本：算子实现变更时递增，旧表自动失效
 
 
 def set_table_dir(path) -> Path:
@@ -64,7 +65,7 @@ def _cfg_key(cfg) -> tuple:
 def _table_path(kind: str, key: tuple) -> Path:
     """配置键 → 表文件路径（每个算子/配置一张表）。"""
     d_list, c1, c2 = key[1], key[2], key[3]
-    name = f"{kind}_d{'-'.join(map(str, d_list))}_c1-{c1}_c2-{c2}"
+    name = f"{kind}_{_TABLE_VER}_d{'-'.join(map(str, d_list))}_c1-{c1}_c2-{c2}"
     if kind == "sqrt":
         name += f"_{key[4]}"
     return _TABLE_DIR / f"{name}.npy"

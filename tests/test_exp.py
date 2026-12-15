@@ -91,6 +91,26 @@ def test_coeff_poly_truncation_and_shifts():
     assert abs(got2 - eval_coeff_poly(row, "1011", 10, 10)) < 1e-9
 
 
+def test_coeff_input_carry():
+    """小数位舍入进位到指数位：frac → 1 时 n+1（不回绕成 2^0）。"""
+    from snn_ops.config import ApproxConfig
+    from snn_ops.tables import exp_value
+    for cfg in (ApproxConfig((3, 7), 7, 7), ApproxConfig((2, 2), 2, 2)):
+        # f = 1 - 2^-11：round(frac·1024)=1024 → 进位，输出 ≈ 2^f（若回绕则 ≈ 2^0）
+        f = 1.0 - 2.0 ** -11
+        got = exp_value(f, cfg)
+        assert got > 1.5, (cfg, got)                    # 进位生效（非回绕的 ≈1.0）
+        assert abs(got / 2.0 ** f - 1.0) < 5e-2, (cfg, got)
+        # delta = -2^-12：frac = 1-2^-12 → 进位到 n=0，输出 ≈ 1.0（非回绕的 ≈0.5）
+        got = exp_value(-2.0 ** -12, cfg)
+        assert got > 0.75, (cfg, got)
+        assert abs(got / 2.0 ** (-2.0 ** -12) - 1.0) < 5e-2, (cfg, got)
+        # delta = -2^-11：frac = 1-2^-11 → 进位，输出 ≈ 1.0（非回绕的 ≈0.5）
+        got = exp_value(-2.0 ** -11, cfg)
+        assert got > 0.75, (cfg, got)
+        assert abs(got / 2.0 ** (-2.0 ** -11) - 1.0) < 5e-2, (cfg, got)
+
+
 def test_encode_exp_coeff_smoke():
     # 合成系数 C0=1, C1=C2=0：P≡1 → 输出 2^n
     rows = [CoeffRow(c0=1.0, c1_int=0, c2_int=0, scale1=0, scale2=0) for _ in range(4)]

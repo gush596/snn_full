@@ -118,7 +118,10 @@ def encode_exp_coeff(delta: float, rows, d1: int, d2: int, c1_len: int, c2_len: 
     z = float(np.float16(max(delta, EXP_MIN)))
     n = int(np.floor(z))
     frac = z - n
-    f_bits = int(round(frac * 1024)) & 0x3FF
+    f_bits = int(floor(frac * 1024 + 0.5))   # 小数位四舍五入（half-up）
+    if f_bits == 1024:                        # 舍入进位到指数位（frac → 1）
+        f_bits = 0
+        n += 1
     seg = f_bits >> (10 - d1)
     rest_bits = f"{f_bits & ((1 << (10 - d1)) - 1):0{10 - d1}b}"
     value = eval_coeff_poly(rows[seg], rest_bits, c1_len, c2_len)

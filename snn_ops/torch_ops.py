@@ -220,7 +220,10 @@ def exp_value(delta: torch.Tensor, cfg: ApproxConfig, style: str = "v2") -> torc
     n, frac = _exp_split(delta)
     d1, d2 = cfg.d_list
     w = 10 - d1
-    f_bits = torch.round(frac * 1024).to(torch.int64) & 0x3FF
+    fb = torch.floor(frac * 1024 + 0.5).to(torch.int64)   # 小数位四舍五入（half-up）
+    icarry = (fb == 1024).to(torch.float64)               # 舍入进位到指数位
+    f_bits = fb & 0x3FF
+    n = n + icarry
     seg = f_bits >> w
     rest = f_bits & ((1 << w) - 1)
     rows = _rows_to_tensors(exp_rows(d1, d2, cfg.c1_len, cfg.c2_len), str(device))
