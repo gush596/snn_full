@@ -13,11 +13,12 @@ from .linear import replace_attention_mul, replace_linear_mul, sn_attention, sn_
 from .model_replace import replace_model
 from .norm import replace_layernorm, sn_layernorm
 from .rmsnorm import replace_rmsnorm, sn_rmsnorm
+from .silu import replace_silu, sn_silu
 from .softmax import replace_softmax, sn_softmax
 
 __all__ = [
     "sn_softmax", "replace_softmax", "sn_rmsnorm", "replace_rmsnorm",
-    "sn_layernorm", "replace_layernorm",
+    "sn_layernorm", "replace_layernorm", "sn_silu", "replace_silu",
     "sn_linear", "replace_linear_mul", "sn_matmul", "replace_attention_mul", "sn_attention",
     "replace_model",
 ]

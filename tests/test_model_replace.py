@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from layers.model_replace import replace_model        # noqa: E402
 from layers.norm import sn_layernorm                  # noqa: E402
+from layers.silu import sn_silu, replace_silu         # noqa: E402
 from snn_ops.config import main_config                # noqa: E402
 
 
@@ -35,6 +36,7 @@ class TinyModel(nn.Module):
         self.ln = nn.LayerNorm(dim)
         self.rms = nn.RMSNorm(dim)
         self.sm = nn.Softmax(dim=-1)
+        self.act = nn.SiLU()
         self.dim = dim
 
     def forward(self, x):
@@ -44,6 +46,7 @@ class TinyModel(nn.Module):
         attn = F.softmax(scores, dim=-1) @ v          # 显式 softmax（eager）
         h = self.ln(h + attn)
         h = self.rms(h)
+        h = F.silu(h) * self.act(h)                   # 两处 silu（函数式 + nn.SiLU）
         return self.sm(h)
 
 
@@ -113,12 +116,39 @@ def test_sn_layernorm_function():
     print("  [PASS] sn_layernorm 与 nn.LayerNorm 近似一致（误差 <2e-2）")
 
 
+def test_silu_replacement():
+    """silu 替换：函数式 + nn.SiLU 均被拦截；与标量实现一致。"""
+    torch.manual_seed(0)
+    model = TinyModel().eval()
+    x = torch.randn(2, 5, 8)
+    cfg = _cfg()
+    with torch.inference_mode():
+        base = model(x)
+        with replace_model(model, cfg, scope="silu") as stats:
+            replaced = model(x)
+        restored = model(x)
+    assert "silu" in stats and stats["silu"].calls >= 2, stats
+    assert not torch.equal(base, replaced), "silu 替换后输出应变化"
+    assert torch.equal(base, restored), "退出后应恢复"
+    # 与 snn_ops.silu 标量语义一致（float64）
+    from snn_ops.silu import silu as silu_scalar
+    vals = [-3.5, -0.7, -1e-9, 0.0, 1e-9, 0.5, 2.3, 7.7]
+    xt = torch.tensor(vals, dtype=torch.float64)
+    got = sn_silu(xt, cfg=cfg)
+    for v, g in zip(vals, got.tolist()):
+        want = silu_scalar(v, exp_cfg=cfg.exp, div_cfg=cfg.division,
+                          mul_cfg=cfg.mul, replace_mul=True)
+        assert g == want or (want != want and g != g), (v, g, want)
+    print(f"  [PASS] silu 替换（calls={stats['silu'].calls}）+ 标量逐位一致（{len(vals)} 样本）")
+
+
 def main():
     print("=== layers/model_replace ===")
     test_replace_and_restore()
     test_scope_isolation()
     test_softmax_module_interception()
     test_sn_layernorm_function()
+    test_silu_replacement()
     print("全部通过 ✅")
 
 
