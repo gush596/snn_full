@@ -63,11 +63,22 @@ def _attention_mask(input: torch.Tensor) -> torch.Tensor:
 
 def sn_softmax(input: torch.Tensor, dim: int = -1, *, cfg: SnnFullConfig,
                dtype: torch.dtype = None) -> torch.Tensor:
-    """推理用近似 softmax。负无穷（或 dtype 最小值）视为掩码；整行掩码返回 0。"""
+    """推理用近似 softmax。负无穷（或 dtype 最小值）视为掩码；整行掩码返回 0。
+
+    显存优化：注意力矩阵（dim=-1 且倒数第二维为查询行）超过
+    cfg.softmax_query_chunk 时按查询行分块——各查询行的 max/sum 独立，
+    分块与整算**逐位一致**，但峰值中间量从 [.., S, S] 降为 [.., chunk, S]。
+    """
     if not input.is_floating_point():
         raise TypeError("sn_softmax 期望浮点输入")
     if input.numel() == 0:
         return input.softmax(dim, dtype=dtype)
+    chunk = cfg.softmax_query_chunk
+    if (chunk and input.dim() >= 2 and dim in (-1, input.dim() - 1)
+            and input.size(-2) > chunk):
+        outs = [sn_softmax(input[..., s:s + chunk, :], dim, cfg=cfg, dtype=dtype)
+                for s in range(0, input.size(-2), chunk)]
+        return torch.cat(outs, dim=-2)
     device = str(input.device)
     use_mul = cfg.replace_softmax_mul
     mapping = ops.mul_mapping(cfg.mul.d_list, cfg.mul.use_round, device) if use_mul else None

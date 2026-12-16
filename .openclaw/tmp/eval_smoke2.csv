@@ -1,0 +1,5 @@
+timestamp,model,suite,dataset,case,params,n,primary,primary_name,metrics,seconds
+2026-12-16T16:35:08,smoke-model(smoke),mc,piqa,base,-,6,0.5,accuracy,"{""accuracy"": 0.5}",0.02
+2026-12-16T16:35:08,smoke-model(smoke),mc,piqa,snn,3333,6,0.5,accuracy,"{""accuracy"": 0.5}",0.31
+2026-12-16T16:35:08,smoke-model(smoke),mc,arc_easy,base,-,6,0.3333,accuracy_norm,"{""accuracy"": 0.3333333333333333, ""accuracy_norm"": 0.3333333333333333}",0.0
+2026-12-16T16:35:08,smoke-model(smoke),mc,arc_easy,snn,3333,6,0.3333,accuracy_norm,"{""accuracy"": 0.3333333333333333, ""accuracy_norm"": 0.3333333333333333}",0.03

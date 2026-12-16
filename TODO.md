@@ -176,6 +176,23 @@
 
 ---
 
+## 八、测评效率 / 显存优化（2026-12-16）
+
+- [x] **批量 MC 打分**（`eval/run_eval.py::score_examples`）：全部 (示例,选项) 行按长度排序
+  分批，左 padding + attention_mask + position_ids（cumsum 对齐 RoPE）；
+  **logits_to_keep = 最长续写+1**（首个续写 token 的预测 logit 在其前一位置——
+  注意 logits_to_keep=N 保留末尾 N 个位置，直接 N=续写长会错位一格），
+  logits 大张量 [B,S,V] 从整序列降为续写段；`--batch-rows`（默认 16）可调。
+  与逐条参考数值一致（批形状 GEMM 浮点噪声 ~1e-6，决策不变；
+  tests/test_eval_scoring.py 3 项）。
+- [x] **softmax 查询分块**（`SnnFullConfig.softmax_query_chunk`，默认 512，0=关）：
+  注意力矩阵按查询行分块，峰值中间量 [..,S,S]→[..,chunk,S]（长序列显存大头），
+  各查询行独立 → **分块与整算逐位一致**（chunk=1/7/0 测试）。
+- [x] 杂项：数据集间 `torch.cuda.empty_cache()`；`analysis/bench_eval.py` 基准脚本。
+- **待办**：KV-cache 前缀共享打分（prompt 不重复前向）可再提速，暂未做。
+
+---
+
 ### 进度日志
 
 - 2026-12-11：完成现状调研（两仓库核心实现梳理完毕），建立本 TODO 与仓库骨架。

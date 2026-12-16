@@ -78,6 +78,8 @@ class SnnFullConfig:
     # ---- silu ----
     replace_silu: bool = True             # 是否用 SNN 化 silu 替换
     silu_replace_mul: bool = True         # silu 内部乘法是否替换
+    # ---- 显存优化 ----
+    softmax_query_chunk: int = 512        # softmax 按查询行分块（限峰值显存）；0 = 不分块
     # ---- 算子参数 ----
     mul: MulConfig = field(default_factory=MulConfig)
     exp: ApproxConfig = field(default_factory=ApproxConfig)
@@ -90,6 +92,8 @@ class SnnFullConfig:
                      f" softmax乘法={self.replace_softmax_mul} rmsnorm乘法={self.replace_rmsnorm_mul}"
                      f" layernorm乘法={self.replace_layernorm_mul}")
         lines.append(f"  silu: 替换={self.replace_silu} 内部乘法替换={self.silu_replace_mul}")
+        if self.softmax_query_chunk:
+            lines.append(f"  显存: softmax 查询分块={self.softmax_query_chunk}")
         lines.append(f"  乘法 D 列表={list(self.mul.d_list)} (T={self.mul.periods}) 进位舍入={self.mul.use_round}")
         for name, cfg in (("指数", self.exp), ("除法", self.division), ("根号", self.sqrt)):
             extra = f" 缩放={cfg.scale_mode}" if isinstance(cfg, SqrtConfig) else ""
@@ -109,6 +113,7 @@ def main_config(
     replace_layernorm_mul: bool = True,
     replace_silu: bool = True,
     silu_replace_mul: bool = True,
+    softmax_query_chunk: int = 512,
     # 乘法：D 列表
     mul_d_list=(3, 3),
     mul_use_round: bool = True,
@@ -136,6 +141,7 @@ def main_config(
         replace_layernorm_mul=replace_layernorm_mul,
         replace_silu=replace_silu,
         silu_replace_mul=silu_replace_mul,
+        softmax_query_chunk=softmax_query_chunk,
         mul=MulConfig(tuple(mul_d_list), mul_use_round),
         exp=ApproxConfig(tuple(exp_d_list), exp_c1_len, exp_c2_len, objective=objective),
         division=ApproxConfig(tuple(division_d_list), division_c1_len, division_c2_len,

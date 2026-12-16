@@ -152,12 +152,66 @@ def iter_plan(cases, params_list):
 
 
 # ---------------------------------------------------------------------------
-# MC 多选打分
+# MC 多选打分（批量：全部 (示例,选项) 行按长度排序分批，左 padding +
+# logits_to_keep 只算续写段 —— 与逐条打分逐值一致，提速 + 降显存）
 # ---------------------------------------------------------------------------
 
 @torch.inference_mode()
+def score_examples(model, tokenizer, examples, device, batch_rows: int = 16):
+    """批量选项 loglikelihood → [[ll_per_choice], ...]。
+
+    与 score_choices 数值一致（批形状 GEMM 浮点噪声 ~1e-6，决策不变）。
+    效率/显存要点：
+    - 行 = (prompt + 续写)，按总长排序分批，左 padding + attention_mask +
+      position_ids（cumsum 对齐 RoPE）；
+    - logits_to_keep = 最长续写 + 1（首个续写 token 的预测 logit 在其前一位置）：
+      logits 只为续写段计算，[B, S, V] 大张量从整序列降为续写段（V 大时显存大头）；
+    - 续写 token 在 kept 窗口内按行尾对齐取位（n_cont - 1 - c_len + k）。
+    """
+    import torch.nn.functional as F
+    rows = []
+    for i, e in enumerate(examples):
+        p_ids = tokenizer.encode(e.prompt, add_special_tokens=False)
+        for j, c in enumerate(e.choices):
+            c_ids = tokenizer.encode(c, add_special_tokens=False)
+            rows.append((i, j, c_ids, p_ids + c_ids))
+    rows.sort(key=lambda r: len(r[3]))
+    out_ll = [[None] * len(e.choices) for e in examples]
+    pad_id = getattr(tokenizer, "pad_token_id", None) or 0
+
+    for start in range(0, len(rows), max(batch_rows, 1)):
+        batch = rows[start:start + max(batch_rows, 1)]
+        # 首个续写 token 的预测 logit 在其前一位置 → 多留 1 位
+        n_cont = max(len(r[2]) for r in batch) + 1
+        length = max(len(r[3]) for r in batch)
+        bsz = len(batch)
+        input_ids = torch.full((bsz, length), pad_id, dtype=torch.long, device=device)
+        attn = torch.zeros((bsz, length), dtype=torch.long, device=device)
+        for bi, (_, _, _, ids) in enumerate(batch):
+            tail = length - len(ids)
+            input_ids[bi, tail:] = torch.tensor(ids, dtype=torch.long, device=device)
+            attn[bi, tail:] = 1
+        position_ids = (attn.long().cumsum(-1) - 1).masked_fill(attn == 0, 0)
+        model_inputs = dict(input_ids=input_ids, attention_mask=attn,
+                            position_ids=position_ids, use_cache=False)
+        try:
+            outputs = model(**model_inputs, logits_to_keep=n_cont)
+            logp = F.log_softmax(outputs.logits.float(), -1)        # [B, n_cont, V]
+        except TypeError:   # 不支持 logits_to_keep 的模型：全量 logits 再切尾
+            outputs = model(**model_inputs)
+            logp = F.log_softmax(outputs.logits.float(), -1)[:, -n_cont:]
+        for bi, (i, j, c_ids, _) in enumerate(batch):
+            s = n_cont - 1 - len(c_ids)   # 行尾对齐：续写 k 的预测 logit在 kept[s+k]
+            total = 0.0
+            for k, tok in enumerate(c_ids):
+                total += float(logp[bi, s + k, tok])
+            out_ll[i][j] = total
+    return out_ll
+
+
+@torch.inference_mode()
 def score_choices(model, tokenizer, prompt: str, conts: list, device):
-    """各选项续写的 loglikelihood → (ll, ll_norm, n_tokens)。"""
+    """单示例打分（参考实现；批量路径见 score_examples）。"""
     import torch.nn.functional as F
     prompt_ids = tokenizer.encode(prompt, add_special_tokens=False)
     conts_ids = [tokenizer.encode(c, add_special_tokens=False) for c in conts]
@@ -181,14 +235,16 @@ def score_choices(model, tokenizer, prompt: str, conts: list, device):
     return ll, ll_norm, ntok
 
 
-def eval_mc(model, tokenizer, examples, device) -> dict:
+def eval_mc(model, tokenizer, examples, device, batch_rows: int = 16) -> dict:
+    scores = score_examples(model, tokenizer, examples, device, batch_rows=batch_rows)
     correct = correct_norm = n_norm = 0
-    for e in examples:
-        ll, ll_norm, _ = score_choices(model, tokenizer, e.prompt, e.choices, device)
+    for e, ll in zip(examples, scores):
         correct += int(ll.index(max(ll)) == e.label)
         if e.report_norm:
             n_norm += 1
-            correct_norm += int(ll_norm.index(max(ll_norm)) == e.label)
+            ntok = [len(tokenizer.encode(c, add_special_tokens=False)) for c in e.choices]
+            lln = [s / max(n, 1) for s, n in zip(ll, ntok)]
+            correct_norm += int(lln.index(max(lln)) == e.label)
     metrics = {"accuracy": correct / max(len(examples), 1)}
     if n_norm:
         metrics["accuracy_norm"] = correct_norm / n_norm
@@ -247,7 +303,8 @@ def run_mc(args, csvlog: CsvLog, device):
                 ctx = nullcontext() if case == "base" else \
                     replace_model(model, cfg, scope=SCOPES[case])
                 with ctx:
-                    metrics = eval_mc(model, tokenizer, examples, device)
+                    metrics = eval_mc(model, tokenizer, examples, device,
+                                      batch_rows=args.batch_rows)
                 seconds = round(time.perf_counter() - t0, 2)
                 primary = metrics.get("accuracy_norm", metrics["accuracy"])
                 p_name = "accuracy_norm" if "accuracy_norm" in metrics else "accuracy"
@@ -260,6 +317,8 @@ def run_mc(args, csvlog: CsvLog, device):
                     if "accuracy_norm" in metrics else ""
                 print(f"  [{model_label}] {ds_name:<14} {case:<8} {params:<8}"
                       f" acc={metrics['accuracy']:.4f}{extra}  ({seconds}s)")
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()      # 数据集间释放缓存显存
         if not args.smoke:
             free_model(model)
 
@@ -372,6 +431,8 @@ def main():
     ap.add_argument("--mul-d", default="3,3", help="乘法 D 列表（逗号分隔）")
     ap.add_argument("--glue-model", default="textattack/bert-base-uncased-{task}")
     ap.add_argument("--limit", type=int, default=None, help="每数据集样本上限")
+    ap.add_argument("--batch-rows", type=int, default=16,
+                    help="MC 打分批行数（(示例,选项) 行；越大越快、显存越高）")
     ap.add_argument("--shots", type=int, default=5, help="MMLU few-shot 数")
     ap.add_argument("--batch-size", type=int, default=16)
     ap.add_argument("--max-length", type=int, default=256)
