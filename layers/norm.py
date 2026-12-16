@@ -17,7 +17,7 @@ from functools import partial
 
 import torch
 
-from snn_ops import torch_ops as ops
+from snn_ops import fast_ops as ops
 from snn_ops.config import SnnFullConfig
 
 

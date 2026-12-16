@@ -23,7 +23,9 @@ snn_full/
 │   ├── silu.py       # silu（x·σ(x)，复用乘法/指数/除法）
 │   ├── fitting.py    # 泰勒拟合流程（导数范围→2^n→0..2^d2-1）
 │   ├── tables.py     # 配置→系数表缓存 + exp/div/sqrt 统一调度
-│   └── torch_ops.py  # torch 向量化算子（与标量路径逐位一致）
+│   ├── torch_ops.py  # torch 向量化算子（与标量路径逐位一致）
+│   ├── fast_ops.py   # 查表快速算子（层路径用，与 torch_ops 逐位一致）
+│   └── gpu_map.py    # GPU 映射版（全映射表 gather）
 ├── layers/           # 模型层替换（softmax / rmsnorm / linear+attention）
 └── tests/            # 单元测试（对照原实现 / 参考实现精度）
 ```
@@ -76,6 +78,12 @@ out = gpu_map.div_map_value(x, cfg.division)          # 1/x（exp_map_value / sq
 - `replace_attention_mul` 捕获 `torch.matmul`（eager 注意力路径）；融合 SDPA / FlashAttention
   在核内做乘法，需改用 eager 实现。`nn.Linear` 走 `F.linear`，由 `replace_linear_mul` 处理。
 - 近似算子精度：拟合误差 <5e-4（系数模式），查表模式为 5 位表固有粗精度；T2D3 映射约 1% 量级。
+- **层路径性能**（`snn_ops/fast_ops.py`）：layers/ 的 softmax/rmsnorm/silu 走查表快速算子
+  （重链离线折叠为 (key, scale) 二维表/全映射表，运行时 1 次 gather）+ FP16 值张量
+  float16 紧凑存储 + silu 两支共用 exp/div——**与旧 float64 链逐位一致**
+  （tests/test_fast_ops.py 全量位模式 + 层路径新旧对照），CPU 实测 softmax 4×、
+  silu 7.4×、分配内存 3.6~5.8×（analysis/bench_speed.py；GPU 收益更大，旧链
+  大量 float64 运算在 GPU 上为 1/32 速率）。
 - GPU 映射版（`snn_ops/gpu_map.py`）：exp/div/sqrt 用 65536 项输入位模式→输出值全映射表
   （256KB/算子/配置，由 torch_ops 逐项生成，逐位一致）；乘法用 1024 项同构性表（mm3 同款）。
   纯 gather 语义，CPU/CUDA 一致；tests/test_gpu_map.py 全量位模式回归。

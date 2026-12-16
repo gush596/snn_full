@@ -55,8 +55,13 @@ def mul_mapping(d_list, use_round: bool, device: str = "cpu") -> torch.Tensor:
 
 
 def _mapped_bits(operand: torch.Tensor, mapping: torch.Tensor):
-    """map_value 的位级中间量：(negative, magnitude)。"""
-    bits = operand.clamp(-65504.0, 65504.0).to(torch.float16).contiguous().view(torch.int16).to(torch.int32)
+    """map_value 的位级中间量：(negative, magnitude)。
+
+    先转 FP16 再 clamp（与先 clamp 再转 FP16 逐位等价：FP16 转换只会
+    舍入到 ≤65504 或 inf，inf 被 clamp 饱和到 65504；对标量
+    multiply.map_value 的先 clamp 语义一致），可直接接受 bf16 等原生 dtype。
+    """
+    bits = operand.to(torch.float16).clamp(-65504.0, 65504.0).contiguous().view(torch.int16).to(torch.int32)
     exponent = bits & 0x7C00
     frac = (bits & 0x3FF).to(torch.long)
     magnitude = torch.where(exponent == 0, torch.zeros_like(exponent), exponent + mapping[frac])

@@ -13,7 +13,7 @@
 
 import torch
 
-from snn_ops import torch_ops as ops
+from snn_ops import fast_ops as ops
 from snn_ops.config import SnnFullConfig
 
 LOG2E = 1.4426950408889634
@@ -73,18 +73,18 @@ def sn_softmax(input: torch.Tensor, dim: int = -1, *, cfg: SnnFullConfig,
     mapping = ops.mul_mapping(cfg.mul.d_list, cfg.mul.use_round, device) if use_mul else None
     log2e = torch.tensor(LOG2E, dtype=torch.float64, device=input.device)
 
-    x = input.to(torch.float64)
-    y = ops.mul_value(x, log2e, mapping) if use_mul else x * LOG2E
+    y = ops.mul_value(input, log2e, mapping) if use_mul else input.to(torch.float64) * LOG2E
     masked = _attention_mask(input)
-    y = y.masked_fill(masked, -torch.inf)
+    y.masked_fill_(masked, -torch.inf)
     maximum = y.amax(dim=dim, keepdim=True)
-    delta = y - maximum.masked_fill(maximum.isneginf(), 0)
+    delta = y.sub_(maximum.masked_fill(maximum.isneginf(), 0))
 
-    weights = ops.exp_value(delta, cfg.exp)
-    weights = weights.masked_fill(masked, 0.0)
-    numerator = ops.mul_map_value(weights, mapping) if use_mul else weights
+    # exp/div 查表（与 torch_ops 逐位一致）；FP16 值张量用 float16 紧凑存储（转换无损）
+    weights = ops.exp_value(delta, cfg.exp, dtype=torch.float16)
+    weights.masked_fill_(masked, 0.0)
+    numerator = ops.mul_map_value(weights, mapping, torch.float16) if use_mul else weights
 
-    total = weights.sum(dim=dim, keepdim=True)
+    total = weights.sum(dim=dim, keepdim=True, dtype=torch.float64)
     positive = total > 0
     inverse = ops.div_value(total.clamp_min(torch.finfo(torch.float64).tiny), cfg.division)
     result = numerator * torch.where(positive, inverse, torch.zeros_like(inverse))

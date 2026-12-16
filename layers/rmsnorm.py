@@ -17,32 +17,35 @@ from dataclasses import dataclass
 
 import torch
 
-from snn_ops import torch_ops as ops
+from snn_ops import fast_ops as ops
 from snn_ops.config import SnnFullConfig
+
+
+def _plain_prod(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    return ops.plain_prod(a, b)
 
 
 def sn_rmsnorm(input: torch.Tensor, weight: torch.Tensor = None, eps: float = 1e-6,
                *, cfg: SnnFullConfig) -> torch.Tensor:
-    """把最后一维归一化（float64 内部计算），再乘原有 weight。"""
+    """把最后一维归一化（乘积按操作数精度选 float32/float64，与旧 float64 链同值），
+    再乘原有 weight。sqrt/div 走查表（与 torch_ops 逐位一致）。"""
     device = str(input.device)
     use_mul = cfg.replace_rmsnorm_mul
     mapping = ops.mul_mapping(cfg.mul.d_list, cfg.mul.use_round, device) if use_mul else None
 
     def mul(a, b):
-        return ops.mul_value(a, b, mapping) if use_mul else a * b
+        return ops.mul_value(a, b, mapping) if use_mul else _plain_prod(a, b)
 
-    hidden = input.to(torch.float64)
-    square = mul(hidden, hidden)
+    square = mul(input, input)
     inverse_width = torch.tensor(1.0 / input.shape[-1], dtype=torch.float64, device=input.device)
-    mean_square = mul(inverse_width, square.sum(dim=-1, keepdim=True))
+    mean_square = mul(inverse_width, square.sum(dim=-1, keepdim=True, dtype=torch.float64))
 
     root = ops.sqrt_value(mean_square + eps, cfg.sqrt)
     inverse = ops.div_value(root, cfg.division)
-    normalized = mul(inverse, hidden).to(input.dtype)
+    normalized = mul(inverse, input).to(input.dtype)
     if weight is None:
         return normalized
-    return mul(weight.to(torch.float64), normalized.to(torch.float64)).to(
-        torch.promote_types(weight.dtype, normalized.dtype))
+    return mul(weight, normalized).to(torch.promote_types(weight.dtype, normalized.dtype))
 
 
 @dataclass

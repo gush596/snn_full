@@ -19,7 +19,7 @@ from dataclasses import dataclass
 import torch
 from torch.overrides import TorchFunctionMode
 
-from snn_ops import torch_ops as ops
+from snn_ops import fast_ops as ops
 from snn_ops.config import SnnFullConfig
 
 from .softmax import sn_softmax
@@ -29,7 +29,7 @@ def _mapped(x: torch.Tensor, cfg: SnnFullConfig, enabled: bool) -> torch.Tensor:
     if not enabled:
         return x
     mapping = ops.mul_mapping(cfg.mul.d_list, cfg.mul.use_round, str(x.device))
-    return ops.mul_map_value(x, mapping, torch.float64).to(x.dtype)
+    return ops.mul_map_value(x, mapping, x.dtype)
 
 
 def sn_linear(input: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor = None,

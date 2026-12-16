@@ -150,7 +150,7 @@ def mul_map_value(operand: torch.Tensor, mapping: torch.Tensor) -> torch.Tensor:
     语义与 torch_ops.mul_map_value 一致：次正规冲刷 0（含指数增量）、溢出饱和 0x7BFF。
     输出 float32（值为 FP16 位模式的无损重解释）。
     """
-    bits = operand.clamp(-65504.0, 65504.0).to(torch.float16).contiguous()
+    bits = operand.to(torch.float16).clamp(-65504.0, 65504.0).contiguous()
     raw = bits.view(torch.int16).to(torch.int32)
     signs = (raw >> 15) & 0x1                      # maping_gpu：signs / exponents / fractions
     exponents = (raw >> 10) & 0x1F

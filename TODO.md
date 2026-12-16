@@ -143,6 +143,39 @@
 
 ---
 
+## 八、性能优化：查表快速路径（2026-12-16）
+
+**问题（用户反馈）**：即便 GPU 版本，模型推理效率仍太低、显存占用大。
+定位：层替换（softmax/rmsnorm/silu/线性映射）全部走 torch_ops 的 float64
+逐元素长链（exp/div/sqrt 每调用 ~30+ 核、含 frexp/ldexp，多个整张量临时量），
+大张量上又慢又吃显存；gpu_map 的查表版未接入层路径。
+
+- [x] **`snn_ops/fast_ops.py`（表驱动快速算子）**：重链离线折叠进查找表，运行时 1 次 gather：
+  - exp：输入 clamp→FP16 截断后为纯函数 ⇒ 65536 项全映射表（复用 gpu_map 建表/落盘缓存）；
+  - div：(key, frexp 指数 e) 二维表（系数模式 key=m_bits 低 10 位+特殊行；查表模式 key=addr+2^d1·[carry==1]）；
+  - sqrt：(y_bits&0x7FFF, k) 二维表（全模式通用；全 FP16 位模式扫描建表覆盖 nan 载荷 key）；
+  - 表值全部由 torch_ops 参考在构造输入上生成 ⇒ **与 torch_ops/标量参考逐位一致**
+    （含 NaN/inf/次正规/溢出/负数等极端输入；scale 越界 clamp 与饱和语义一致）。
+- [x] **层路径接入**（layers/）：softmax/rmsnorm/silu/norm/linear 全部改走 fast_ops；
+  FP16 值张量（exp/div/映射输出）改 float16 紧凑存储（转换无损）；乘法按操作数精度
+  自动选 float32（≤11 位有效时无损）/float64；silu 两支共用一次 exp/一次 div
+  （x≥0 的 e^-x 与 x<0 的 e^x 输入同为 -|x|·log2e，融合后逐位一致）。
+  **输出与旧 float64 链逐位一致**（tests/test_fast_ops.py 层路径新旧对照 4 种 dtype 全过）。
+- [x] `torch_ops._mapped_bits` / `gpu_map.mul_map_value` clamp 顺序改为先转 FP16 再 clamp
+  （与先 clamp 语义逐位等价），支持 bf16 等原生 dtype 操作数免 float64 中转。
+- [x] **基准**（analysis/bench_speed.py，CPU torch 2.15，A/B 交替计时）：
+  softmax [2,8,256,256] bf16 **4.0×/内存 3.6×**；silu [4,512,1024] **7.4×/5.8×**；
+  rmsnorm 1.1×/1.5×（热点是固有 T2D3 映射）；线性映射 1.0×/1.4×。
+  GPU 预期收益更大（旧链 float64 运算在 GPU 为 1/32 速率、内核数多）。
+- 测试：全套无回归（含新增 test_fast_ops.py：全量 65536 位模式 × 10 配置 + 极端值 +
+  层路径逐位对照 + 速度抽查）。
+
+**下一步/可选**：① 真机 GPU 端到端评测（eval/run_eval）验证墙钟与显存峰值；
+② torch.compile 融合 _mapped_bits/乘积链（当前热点是固有 T2D3 映射 ~10 个逐元素核）；
+③ 可选 fast-math 模式（softmax 的 y/delta 也降到 float32，代价是 FP16 平局处偶发 1 ULP 差异）。
+
+---
+
 ### 进度日志
 
 - 2026-12-11：完成现状调研（两仓库核心实现梳理完毕），建立本 TODO 与仓库骨架。
@@ -207,3 +240,5 @@
   全套测试（含新增 test_gpu_map / test_model_replace）无回归。
 - **下一步**：真模型端到端评测（GLUE/MMLU 链路已在 eval/run_eval 就绪，待跑全量数据）、README/文档完善。
 - 2026-12-15（拟合目标 + 测评扩展）：详见「七」小节；待用户确认默认目标切换。
+- 2026-12-16（性能优化）：详见「八」小节——fast_ops 查表快速路径接入层路径，
+  与旧 float64 链逐位一致，CPU 实测 softmax 4×/silu 7.4×、内存 3.6~5.8×。
