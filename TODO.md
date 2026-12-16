@@ -242,3 +242,7 @@
 - 2026-12-15（拟合目标 + 测评扩展）：详见「七」小节；待用户确认默认目标切换。
 - 2026-12-16（性能优化）：详见「八」小节——fast_ops 查表快速路径接入层路径，
   与旧 float64 链逐位一致，CPU 实测 softmax 4×/silu 7.4×、内存 3.6~5.8×。
+- 2026-12-16（测评去重）：`eval/run_eval.py` 改进——① base 不随参数组合重复
+  （每模型×数据集只测一次，CSV params 记 "-"）；② 始终维护同一 CSV 文件，
+  启动时读取已有结果，同配置（判重键 model×suite×dataset×case×params，base 忽略
+  params，兼容历史行）自动跳过不重测，支持中断续跑；tests/test_run_eval_csv.py 5 项。
